@@ -74,11 +74,13 @@ struct SandboxesView: View {
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         asksCard
+                        SandboxVaultCard()
                         activityCard
                     }
                 }
             } else {
                 notReady
+                ScrollView { SandboxVaultCard() }
             }
         }
         .padding(16)

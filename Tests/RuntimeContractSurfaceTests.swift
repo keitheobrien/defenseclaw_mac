@@ -3,9 +3,11 @@ import Foundation
 @main
 enum RuntimeContractSurfaceTests {
     static func main() {
-        precondition(CommandRegistry.sourceCount == 281, "unexpected upstream command count")
+        precondition(CommandRegistry.sourceCount == 282, "unexpected upstream command count")
         precondition(CommandRegistry.all.count == CommandRegistry.sourceCount, "registry count mismatch")
 
+        precondition(!CommandRegistry.paletteCommands(supportedSetupCommands: nil, runtimeVersion: "1.0.10").contains { $0.title == "sandbox vault list" })
+        precondition(CommandRegistry.paletteCommands(supportedSetupCommands: nil, runtimeVersion: "1.0.11").contains { $0.title == "sandbox vault list" })
         let titles = CommandRegistry.all.map(\.title)
         precondition(Set(titles).count == titles.count, "command titles must be unique")
         precondition(titles.contains("setup amp"), "Amp setup command is missing")

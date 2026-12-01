@@ -117,6 +117,10 @@ Select a connector (the roster chip, a Connectors-table row, or ⌘⇧M) and the
 
 Select a sandbox to inspect its health, OpenShell effective and base policies, DefenseClaw setting sources and organization constraints, and policy revision history. The Network tab connects observed destinations with policy permissions. Activity & Logs combines DefenseClaw events with bounded OpenShell logs, with search, source/severity/decision/time filters, pause/resume, and redacted diagnostic export. Inspection is read-only; unavailable data and retained snapshots are labeled explicitly.
 
+With runtime **1.0.11 or later**, **Sandboxes → Vault (Preview)** lists credential names, allowed hosts, capture status, usage, and storage protection. Add, replace, bind, rename, confirm captured credentials, or remove entries. Values use masked input and travel through stdin; Activity retains command status without credential output. Start a sandbox with `--vault NAME` to give its agent a placeholder bound to the selected host.
+
+**AI Discovery → Skills** shows individual skill folders and plugin skills, including content SHA-256, read status, scope, home-relative location, version, author, plugin provenance, and discovery state. Search across products and metadata; select a row for details. Incomplete inventory is labeled, missing fields remain unknown, and manifest claims are marked unverified. Existing **Skills** catalog actions remain available separately. Advanced runtime settings include skill hashing, opt-in manifest sharing, and vault auto-capture. [Runtime 1.0.11 integration verification](docs/RUNTIME_1.0.11_FEATURE_VERIFICATION_2026-12-01.md)
+
 **Inventory** combines per-connector assets with IDE extensions and stable agent identities. IDE inventory includes enablement, AI classification, user, scope, and remote location; observed agents include session counts and first/last-seen details. AI Discovery also separates discovered products from local models.
 
 ### Runtime Sensors
