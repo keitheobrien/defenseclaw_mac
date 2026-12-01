@@ -47,7 +47,7 @@ macOS may require background-service approval. Runtime **agent actions** also re
 
 Choose **DefenseClawMac → Check for Updates…** or use **Settings → General**. The app checks GitHub for updates on launch and then every six hours; a manual check runs immediately. When a newer Mac-app version is available, you can use the updater to download and verify the app-only ZIP, install it, and relaunch the app.
 
-The DefenseClaw runtime has a separate update control in **Settings → General**. When OpenCode's background service blocks an upgrade, the app offers **Stop OpenCode and Upgrade…** and asks you to confirm before stopping it and retrying. If the runtime installer reports Amp is still running, quit Amp completely before retrying. If an update check is unavailable, check network access to GitHub and retry.
+The DefenseClaw runtime has a separate update control in **Settings → General**. When OpenCode blocks an upgrade, **Stop OpenCode and Upgrade…** asks for confirmation before closing verified OpenCode terminal sessions and stopping the background service. Save your OpenCode work and close its windows first. Any processes still blocking the upgrade are shown by PID. If the runtime installer reports Amp is still running, quit Amp completely before retrying. If an update check is unavailable, check network access to GitHub and retry.
 
 ## Build & run
 

@@ -24,6 +24,12 @@ struct RuntimeUpgradeAgent: Equatable, Sendable {
     let kind: Kind
     let pid: pid_t
     let executable: String
+    var terminalStart: TerminalStart? = nil
+
+    struct TerminalStart: Equatable, Sendable {
+        let seconds: UInt64
+        let microseconds: UInt64
+    }
 }
 
 enum RuntimeUpgradeAgents {
@@ -31,17 +37,27 @@ enum RuntimeUpgradeAgents {
         let pid: pid_t
         let uid: uid_t
         let executable: String
+        var terminalStart: RuntimeUpgradeAgent.TerminalStart? = nil
     }
 
-    static let openCodeGuidance = "OpenCode is still running. Its background server keeps the DefenseClaw plugin loaded even after the window closes. Quit OpenCode windows and terminal sessions, then choose Stop OpenCode and Upgrade. This interrupts active OpenCode work."
+    static let openCodeGuidance = "OpenCode is still running. Choose Stop OpenCode and Upgrade to close its verified terminal sessions and stop its background server. Save active OpenCode work first."
 
-    static func blocked(_ agents: [RuntimeUpgradeAgent]) -> CLIResult {
+    static func blocked(_ agents: [RuntimeUpgradeAgent], afterStop: Bool = false) -> CLIResult {
         let onlyOpenCode = !agents.isEmpty && agents.allSatisfy { $0.kind == .openCode }
-        let guidance = onlyOpenCode ? openCodeGuidance
-            : "Quit OpenCode and Amp completely, then retry the runtime upgrade. OpenCode may also need its background server stopped with 'opencode service stop'."
-        let names = agents.map { "\($0.kind.rawValue) (PID \($0.pid))" }.joined(separator: ", ")
+        let names = agents.map { agent in
+            let role = agent.terminalStart == nil ? "" : " terminal session"
+            return "\(agent.kind.rawValue)\(role) (PID \(agent.pid))"
+        }.joined(separator: ", ")
+        let guidance: String
+        if !onlyOpenCode {
+            guidance = "Quit OpenCode and Amp completely, then retry the runtime upgrade."
+        } else if afterStop {
+            guidance = "OpenCode did not exit or restarted. Close its remaining windows and terminal sessions, then retry."
+        } else {
+            guidance = openCodeGuidance
+        }
         return CLIResult(exitCode: 75,
-            output: "Runtime upgrade paused before installation: \(guidance)\nStill running: \(names)\n",
+            output: "Runtime upgrade paused before installation: \(guidance) Still running: \(names).\n",
             runtimeUpgradeNeedsOpenCodeStop: onlyOpenCode)
     }
 
@@ -75,7 +91,8 @@ enum RuntimeUpgradeAgents {
     static func match(_ processes: [ProcessIdentity], entries: [String: RuntimeUpgradeAgent.Kind], uid: uid_t) -> [RuntimeUpgradeAgent] {
         processes.compactMap { process in
             guard process.uid == uid, process.pid > 0, let kind = entries[process.executable] else { return nil }
-            return RuntimeUpgradeAgent(kind: kind, pid: process.pid, executable: process.executable)
+            return RuntimeUpgradeAgent(kind: kind, pid: process.pid, executable: process.executable,
+                terminalStart: process.terminalStart)
         }.sorted { $0.pid < $1.pid }
     }
 
@@ -91,17 +108,35 @@ enum RuntimeUpgradeAgents {
         let bytes = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32(capacity)) }
         guard bytes > 0, bytes < capacity else { throw CocoaError(.fileReadUnknown) }
         let uid = getuid()
-        var processes: [ProcessIdentity] = []
-        for pid in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride) where pid > 0 {
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == uid else { continue }
-            var path = [CChar](repeating: 0, count: 4096)
-            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
-            guard let canonical = canonicalExecutable(String(cString: path)) else { continue }
-            processes.append(ProcessIdentity(pid: pid, uid: info.pbi_uid, executable: canonical))
-        }
+        let processes = pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).compactMap { identity(for: $0, uid: uid) }
         return match(processes, entries: installedEntries(home: home, path: path), uid: uid)
+    }
+
+    private static func identity(for pid: pid_t, uid: uid_t) -> ProcessIdentity? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_uid == uid, info.pbi_ruid == uid else { return nil }
+        var path = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+              let executable = canonicalExecutable(String(cString: path)) else { return nil }
+        let terminalStart: RuntimeUpgradeAgent.TerminalStart? = (info.pbi_flags & UInt32(PROC_FLAG_CONTROLT)) != 0
+            ? .init(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec) : nil
+        return ProcessIdentity(pid: pid, uid: info.pbi_uid, executable: executable, terminalStart: terminalStart)
+    }
+
+    /// Stop a specific, previously observed terminal client after explicit
+    /// consent. Revalidate the installed launcher, account, and start time
+    /// immediately before sending a single SIGTERM to the process itself.
+    static func terminateOpenCodeTerminal(_ agent: RuntimeUpgradeAgent) -> Bool {
+        let uid = getuid()
+        let executableName = URL(fileURLWithPath: agent.executable).lastPathComponent
+        guard uid != 0, geteuid() == uid, agent.kind == .openCode, let start = agent.terminalStart,
+              ["opencode", "opencode-cli"].contains(executableName), installedEntries()[agent.executable] == .openCode,
+              let current = identity(for: agent.pid, uid: uid),
+              current.executable == agent.executable, current.terminalStart == start else { return false }
+        return Darwin.kill(agent.pid, SIGTERM) == 0
     }
 
     static func isV2(_ output: String) -> Bool {
