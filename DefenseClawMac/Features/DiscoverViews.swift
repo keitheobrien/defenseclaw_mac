@@ -484,7 +484,7 @@ struct AIDiscoveryView: View {
     @State private var error: String?
     @State private var loaded = false
     @State private var scanRequested = false
-    @State private var showModels = false
+    @State private var discoveryTab = "products"
 
     /// Grouped rows filtered like the TUI's `_apply_filter`, including local
     /// model identity without treating status/format as search dimensions.
@@ -544,11 +544,14 @@ struct AIDiscoveryView: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(Cisco.red).padding(6)
             }
-            Picker("Discoveries", selection: $showModels) {
-                Text("Products (\(snapshot.productRows.count))").tag(false)
-                Text("Models (\(snapshot.modelRows.count))").tag(true)
+            Picker("Discoveries", selection: $discoveryTab) {
+                Text("Products (\(snapshot.productRows.count))").tag("products")
+                Text("Models (\(snapshot.modelRows.count))").tag("models")
+                Text("Skills (\(DiscoveredSkillInventory.rows(from: snapshot.signals).count))").tag("skills")
             }.pickerStyle(.segmented).padding(12)
-            if showModels {
+            if discoveryTab == "skills" {
+                DiscoveredSkillsView(signals: snapshot.signals, search: search, loaded: loaded)
+            } else if discoveryTab == "models" {
                 LocalModelsView(models: snapshot.modelRows, search: search)
             } else if filtered.isEmpty {
                 DCEmptyState(
@@ -569,8 +572,8 @@ struct AIDiscoveryView: View {
                 rowInspector(row)
             }
         }
-        .searchable(text: $search, placement: .toolbar, prompt: "Filter products and models")
-        .onChange(of: showModels) { _, _ in selected = nil }
+        .searchable(text: $search, placement: .toolbar, prompt: "Filter products, models and skills")
+        .onChange(of: discoveryTab) { _, _ in selected = nil }
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -593,7 +596,13 @@ struct AIDiscoveryView: View {
                 .dcQuickHelp("Refresh AI Discovery results")
             }
         }
-        .task { await load() }
+        .task(id: appState.installationGeneration) {
+            snapshot = AIUsageSnapshot()
+            selected = nil
+            loaded = false
+            error = nil
+            await load()
+        }
         // Pulse-fed retry: a transient gateway failure (restart mid-fetch,
         // token rotation) must not freeze the panel on a stale error.
         .task(id: appState.health.fetchedAt) {

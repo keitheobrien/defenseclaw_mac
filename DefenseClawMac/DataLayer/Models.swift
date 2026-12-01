@@ -1063,6 +1063,9 @@ struct AISignal: Sendable, Hashable {
     var model: AIUsageModel? = nil
     var runtime: AIUsageRuntime? = nil
     var evidenceTypes: [String] = []
+    var skillEvidence: [DiscoveredSkillEvidence] = []
+    var partial = false
+    var coverageReason = ""
     /// The OpenShell sandbox a sandbox scan found the signal in (source
     /// "sandbox"); "" for a signal on this machine.
     var sandboxName: String = ""
@@ -1125,6 +1128,9 @@ enum AISignalDecoding {
             model: model,
             runtime: runtime,
             evidenceTypes: stringList(raw["evidence_types"]),
+            skillEvidence: DiscoveredSkillInventory.decodeEvidence(raw["evidence"]),
+            partial: (raw["partial"] as? Bool) == true,
+            coverageReason: string(raw["coverage_reason"]),
             sandboxName: string(raw["sandbox_name"])
         )
     }
@@ -2229,4 +2235,108 @@ enum DCDates {
 extension Date {
     /// TUI STALENESS_WINDOW = 15 minutes.
     var isStale: Bool { Date().timeIntervalSince(self) > 15 * 60 }
+}
+
+// MARK: - Runtime 1.0.11 skill evidence
+
+/// Allowlisted metadata from ai-usage evidence, never raw paths or manifest text.
+struct DiscoveredSkillEvidence: Hashable, Sendable {
+    var name: String
+    var pathHash: String
+    var origin: String
+    var scope: String
+    var location: String
+    var contentHash: String
+    var contentStatus: String
+    var author: String
+    var description: String
+    var version: String
+    var pluginID: String
+    var pluginVersion: String
+    var pluginAuthor: String
+    var pluginEnabled: Bool?
+    var manifestHash: String
+    var manifestSize: Int?
+}
+
+struct DiscoveredSkillRow: Identifiable, Hashable {
+    var id: String
+    var product: String
+    var connector: String
+    var state: String
+    var sandbox: String
+    var partial: Bool
+    var coverageReason: String
+    var facts: DiscoveredSkillEvidence
+    var searchText: String {
+        [product, connector, sandbox, state, facts.name, facts.scope, facts.location,
+         facts.contentStatus, facts.author, facts.description, facts.version,
+         facts.pluginID, facts.pluginAuthor, facts.contentHash].joined(separator: " ")
+    }
+}
+
+enum DiscoveredSkillInventory {
+    static func decodeEvidence(_ value: Any?) -> [DiscoveredSkillEvidence] {
+        guard let rows = value as? [Any] else { return [] }
+        return rows.prefix(1024).compactMap { item in
+            guard let row = item as? [String: Any], row["type"] as? String == "skill_entry" else { return nil }
+            let facts = row["skill"] as? [String: Any] ?? [:]
+            let plugin = facts["plugin"] as? [String: Any] ?? [:]
+            let name = text(row["basename"])
+            guard !name.isEmpty else { return nil }
+            let scope = text(facts["scope"])
+            let location = text(facts["location"])
+            // Project paths are deliberately omitted by runtime. Never recover
+            // an absolute path from raw_path or another evidence field.
+            let safeLocation = scope != "project" && location.hasPrefix("~/")
+                && !location.split(separator: "/").contains("..") ? location : ""
+            return DiscoveredSkillEvidence(
+                name: name, pathHash: text(row["path_hash"]),
+                origin: (row["bundled"] as? Bool) == true ? "bundled" : text(row["origin"]),
+                scope: scope, location: safeLocation,
+                contentHash: hash(facts["content_hash"]), contentStatus: text(facts["content_status"]),
+                author: text(facts["author"]), description: text(facts["description"]), version: text(facts["version"]),
+                pluginID: text(plugin["id"]), pluginVersion: text(plugin["version"]),
+                pluginAuthor: text(plugin["author"]), pluginEnabled: plugin["enabled"] as? Bool,
+                manifestHash: hash(facts["manifest_hash"]), manifestSize: (facts["manifest_size"] as? Int).map { max(0, $0) }
+            )
+        }
+    }
+
+    static func rows(from signals: [AISignal]) -> [DiscoveredSkillRow] {
+        var result: [DiscoveredSkillRow] = []
+        var seen = Set<String>()
+        for (signalIndex, signal) in signals.enumerated() {
+            for facts in signal.skillEvidence {
+                // Retain separate observations for products, sandbox and paths;
+                // content hashes identify content, not individual installations.
+                let identity = [signal.signalID.isEmpty ? "row-\(signalIndex)" : signal.signalID,
+                                signal.product, signal.sandboxName, facts.pathHash, facts.name, facts.pluginID]
+                let id = identity.map { "\($0.utf8.count):\($0)" }.joined()
+                guard seen.insert(id).inserted else { continue }
+                result.append(DiscoveredSkillRow(id: id, product: signal.product,
+                    connector: signal.supportedConnector, state: signal.state, sandbox: signal.sandboxName,
+                    partial: signal.partial, coverageReason: signal.coverageReason, facts: facts))
+            }
+        }
+        return result.sorted { ($0.facts.name, $0.product, $0.id) < ($1.facts.name, $1.product, $1.id) }
+    }
+
+    static func coverageNote(_ signals: [AISignal]) -> String? {
+        let partial = signals.filter { $0.partial && ($0.detector == "skill" || !$0.skillEvidence.isEmpty) }
+        guard !partial.isEmpty else { return nil }
+        let reasons = Set(partial.map(\.coverageReason).filter { !$0.isEmpty }).sorted().joined(separator: ", ")
+        return "Skill inventory is incomplete for \(partial.count) discovery signal\(partial.count == 1 ? "" : "s")"
+            + (reasons.isEmpty ? "." : ": \(reasons).")
+    }
+
+    private static func text(_ value: Any?) -> String {
+        guard let value = value as? String else { return "" }
+        return String(value.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+            .map(String.init).joined().prefix(512))
+    }
+    private static func hash(_ value: Any?) -> String {
+        let value = text(value).lowercased()
+        return value.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) } ? value : ""
+    }
 }

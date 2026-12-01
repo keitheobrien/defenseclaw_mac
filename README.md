@@ -12,6 +12,8 @@ The menu bar shield shows gateway and alert status while the main window is clos
 
 ## Recent releases
 
+- **1.1.40** adds the sandbox credential vault and rich skill inventory for runtime 1.0.11. Manage host-bound credentials in Sandboxes, inspect skill hashes and plugin provenance in AI Discovery, and configure hashing, opt-in manifest sharing, and vault capture. The unified installer includes runtime **1.0.11**. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.40)
+- **1.1.39** fixes upgrades blocked by OpenCode terminal sessions that restart the background server. The reviewed recovery action closes verified terminal clients before stopping the service and reports any remaining blockers by PID. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.39)
 - **1.1.38** reorganized the sidebar, added Gateway and Actions menus, standardized detail panes, and improved keyboard navigation, text readability, and accessibility. Setup now groups its searchable wizards into Essentials, Protection, and Integrations. First run guides you through Agents, Protection, and Review. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.38)
 - **1.1.37** added Model Routing, usage and pricing, guardrail cascade controls, and Agent Substrate access for runtime 1.0.10. It also added a reviewed recovery action when OpenCode's background service blocks an upgrade. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.37)
 - **1.1.36** improved upgrades on Macs where an administrator gateway had left runtime state or connector settings owned by root. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.36)
@@ -83,7 +85,7 @@ The selected local DefenseClaw installation supplies monitoring data. The app ro
 
 Gateway health (`/health`) is unauthenticated. Authenticated API calls use the selected installation's gateway credential. The app watches `config.yaml` and `.env` for changes and resolves rotated credentials without a relaunch. Runtime 1.0.10 separates `DEFENSECLAW_GATEWAY_TOKEN` from the OpenClaw token. [Runtime migration notes](https://github.com/cisco-ai-defense/defenseclaw/releases/tag/1.0.10)
 
-Runtime configuration changes run through `defenseclaw`. Activity shows the reviewed command, output, and result. Credential entry uses hidden input. Administrator gateway actions use the signed helper.
+Runtime configuration changes run through `defenseclaw`. Activity shows the reviewed command and result, plus output when appropriate. Vault operations omit all command output, including partial credential hints. Credential entry uses hidden input. Administrator gateway actions use the signed helper.
 
 ## Panels
 
@@ -117,6 +119,20 @@ Select a connector (the roster chip, a Connectors-table row, or ⌘⇧M) and the
 
 Select a sandbox to inspect its health, OpenShell effective and base policies, DefenseClaw setting sources and organization constraints, and policy revision history. The Network tab connects observed destinations with policy permissions. Activity & Logs combines DefenseClaw events with bounded OpenShell logs, with search, source/severity/decision/time filters, pause/resume, and redacted diagnostic export. Inspection is read-only; unavailable data and retained snapshots are labeled explicitly.
 
+### Credential vault and skill inventory
+
+With runtime **1.0.11 or later**, **Sandboxes → Vault (Preview)** lists credential names, allowed hosts, capture status, usage, and storage protection. Add, replace, bind, rename, confirm captured credentials, or remove entries. Values use masked input and travel through stdin; Activity retains command status without credential output. Start a sandbox with `--vault NAME` to give its agent a placeholder bound to the selected host.
+
+**AI Discovery → Skills** shows individual skill folders and plugin skills, including content SHA-256, read status, scope, home-relative location, version, author, plugin provenance, and discovery state. Search across products and metadata; select a row for details. Incomplete inventory is labeled, missing fields remain unknown, and manifest claims are marked unverified. Existing **Skills** catalog actions remain available separately. Advanced runtime settings include skill hashing, opt-in manifest sharing, and vault auto-capture. [Runtime 1.0.11 integration verification](docs/RUNTIME_1.0.11_FEATURE_VERIFICATION_2026-12-01.md)
+
+The screenshots below use disposable demonstration data.
+
+![Sandbox vault with host bindings, capture status, usage, and storage protection](images/runtime-1.0.11/vault-after.png)
+
+![Discovered skills with content hashes, scope, plugin provenance, and incomplete-inventory warnings](images/runtime-1.0.11/skills-after.png)
+
+### Connector inventory
+
 **Inventory** combines per-connector assets with IDE extensions and stable agent identities. IDE inventory includes enablement, AI classification, user, scope, and remote location; observed agents include session counts and first/last-seen details. AI Discovery also separates discovered products from local models.
 
 ### Runtime Sensors
@@ -143,7 +159,7 @@ Use **Settings → General** to control Dock icon visibility and whether closing
 
 ## Runtime compatibility
 
-The app targets DefenseClaw's schema 9 and uses capabilities reported by the selected runtime. The verification reports cover tested runtime features, native UI behavior, and the scope of external integration testing. [Runtime 1.0.10 feature matrix](docs/RUNTIME_1.0.10_FEATURE_VERIFICATION_2026-11-24.md) · [macOS interface verification](docs/UX_REDESIGN_VERIFICATION_2026-11-25.md)
+The app targets DefenseClaw's schema 9 and uses capabilities reported by the selected runtime. The verification reports cover tested runtime features, native UI behavior, and the scope of external integration testing. [Runtime 1.0.11 vault and skill inventory](docs/RUNTIME_1.0.11_FEATURE_VERIFICATION_2026-12-01.md) · [Runtime 1.0.10 feature matrix](docs/RUNTIME_1.0.10_FEATURE_VERIFICATION_2026-11-24.md) · [macOS interface verification](docs/UX_REDESIGN_VERIFICATION_2026-11-25.md)
 
 - **Enforcement counts** — Hook Calls and Blocks use audit history. Findings use the audit alert queue; legacy installations also group file-backed scan blocks. Canonical findings are not counted again as legacy scan blocks. Per-connector totals can fall back to all-time aggregates.
 - **Alerts** — the runtime’s canonical alert queue, including compatibility events, hook decisions, and user/agent/session attribution, with legacy scan/egress compatibility. Acknowledgement runs through the selected runtime's CLI; the runtime owns persistence. Stream-only entries can be hidden locally.

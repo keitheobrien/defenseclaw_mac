@@ -14,6 +14,7 @@ struct DoctorCheck {
 struct CLICancellationTests {
     static func main() async {
         CLIProcessGroupLauncher.execIfRequested()
+        await outputSummarySuppressesStreaming()
         await readOnlyCommandsDoNotClaimConfigurationChanges()
         await exclusiveUpgradeOperationBlocksOtherCommands()
         await launcherRejectsExternalInvocation()
@@ -28,6 +29,28 @@ struct CLICancellationTests {
         await standardInputIsWrittenAndClosed()
         cancelledResultIsNotSuccessful()
         print("CLICancellationTests passed")
+    }
+
+    @MainActor
+    private static func outputSummarySuppressesStreaming() async {
+        let store = CommandActivityStore(runner: CLIRunner())
+        let marker = "private fixture " + UUID().uuidString
+        let task = Task {
+            await store.run(title: "Private command", binary: "/usr/bin/python3",
+                arguments: ["-c", "import sys,time; print(sys.stdin.read(), flush=True); time.sleep(0.3)"],
+                standardInput: marker, mutation: false, origin: "Test",
+                outputSummary: { _ in "Status only" })
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < deadline {
+            expect(!store.entries.contains { $0.output.contains(marker) || $0.command.contains(marker) },
+                   "private output must never stream into Activity")
+            if store.entries.first?.finishedAt != nil { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let result = await task.value
+        expect(result.succeeded, "fixture command completed")
+        expect(store.entries.first?.output == "Status only", "only approved summary retained")
     }
 
     @MainActor
