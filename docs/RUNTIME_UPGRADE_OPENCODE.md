@@ -4,13 +4,15 @@ OpenCode V2 keeps a background server and its loaded DefenseClaw plugin after it
 
 The app now checks for recognized native OpenCode and Amp processes before downloads, administrator gateway stop, ownership repair, or runtime replacement. Only this account's processes whose kernel executable path matches an installed launcher are recognized. Paths are canonicalized consistently across macOS aliases. Interpreted wrappers and processes started after this check remain covered by the release installer's final guard; its original error is now visible in Settings and the update banner.
 
-When only OpenCode remains, Settings and the banner offer **Stop OpenCode and Upgrade…**. The confirmation explains that active OpenCode work will be interrupted and asks the operator to close windows and terminal sessions first. Consent is bound to the selected installation, CLI, and release, including an already-confirmed source-to-release switch. After confirming, the app verifies OpenCode V2, runs that executable's `service stop` without elevation, and checks that no recognized agent remains before installing. A foreground session, respawned server, failed command, unreadable process scan, changed selection, or cancellation prevents installation. Service commands have bounded timeouts. The stop and upgrade share one cancellable Activity operation and the existing runtime exclusivity guard.
+When only OpenCode remains, Settings and the banner offer **Stop OpenCode and Upgrade…**. Save work and close OpenCode windows. Confirming the action can interrupt active OpenCode work. The confirmation applies to the selected installation, CLI, and release, including an already-confirmed source-to-release switch.
 
-The app does not restart OpenCode after installation. Reopen it after the upgrade so it loads the updated plugin. Amp and older OpenCode versions must be closed manually. The runtime/TUI installer and its shutdown requirement are unchanged.
+A terminal client can outlive `opencode service stop` and start the service again. The confirmed retry closes verified OpenCode terminal processes for the current account first, then runs `service stop` through the verified V2 executable. Before sending a graceful termination signal to a terminal process, the app rechecks its installed executable path, account, and process start time. A process that survives or restarts is listed by PID and the upgrade pauses. Amp and unsupported background processes need to be closed manually. The stop and upgrade are recorded in one cancellable Activity operation.
+
+Reopen OpenCode after the upgrade so it loads the updated plugin.
 
 ## Verification
 
-Contract inspected: DefenseClaw runtime **1.0.10**, `scripts/install.sh` / `assert_no_loaded_plugin_agents`. Installed OpenCode reports **opencode v2.3.2**. Native UI tests use a disposable runtime (1.0.0 → 1.0.1), fake V2 service, and synthetic data; they do not reinstall or downgrade the live runtime.
+On December 1, 2026, an OpenCode **2.3.2** terminal client was still running and had started a replacement background service. Closing that client before stopping the service let the installed Mac app upgrade the live runtime from **1.0.10** to **1.0.11**. The CLI reported 1.0.11 and gateway health returned HTTP 200 afterward. Native UI tests use a disposable runtime (1.0.0 → 1.0.1), fake V2 service, and synthetic data; they do not reinstall or downgrade the live runtime.
 
 ```sh
 ./script/test_runtime_upgrade_agents.sh
@@ -26,7 +28,7 @@ xcodebuild -project DefenseClawMac.xcodeproj -scheme DefenseClawMac \
 git diff --check
 ```
 
-The focused suite covers native process detection, account/path isolation, V2 version validation, the reported installer error, missing consent, successful stop, Amp, V1, version/stop failure, respawn, cancellation, process-scan failure, and installation reselection. Existing gateway recovery and command-cancellation tests remain in place. The native fixture exercises the recovery screen, the real confirmation dialog and Cancel action, stale-release consent, Activity output, and a successful confirmed retry.
+The focused suite covers native process detection, account/path isolation, V2 version validation, the reported installer error, missing consent, successful stop, Amp, V1, version/stop failure, respawn, cancellation, process-scan failure, and installation reselection. It also checks a real process with a controlling terminal, stale process identity, and the order in which the client and server are stopped. The native fixture exercises the recovery screen, the real confirmation dialog and Cancel action, stale-release consent, Activity output, and a successful confirmed retry.
 
 ## Screenshots
 
@@ -36,7 +38,9 @@ All screenshots use synthetic data. The before image reproduces the previous gen
 
 ![After: explanation and recovery action](../images/runtime-upgrade-opencode/after.png)
 
-![Confirmation before stopping OpenCode](../images/runtime-upgrade-opencode/confirmation.png)
+[Previous service-only confirmation](../images/runtime-upgrade-opencode/confirmation.png) · [Updated blocker with process ID](../images/runtime-upgrade-opencode/terminal-retry.png)
+
+![Updated confirmation before closing OpenCode terminal sessions](../images/runtime-upgrade-opencode/terminal-confirmation.png)
 
 ## Release 1.1.37 compatibility scope
 

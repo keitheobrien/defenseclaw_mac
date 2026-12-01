@@ -28,7 +28,8 @@ struct RuntimeUpgradeAgentsTests {
         identification()
         summaries()
         try nativeProcessDetection()
-        for scenario in ["blocked", "success", "amp", "v1", "version-failure", "stop-failure", "respawn", "cancelled", "cancel-finishing", "scan-failure", "selection-change"] {
+        try nativeTerminalTermination()
+        for scenario in ["blocked", "success", "amp", "v1", "version-failure", "stop-failure", "respawn", "terminal-blocked", "terminal-then-service", "terminal-refuses", "terminal-replaced", "cancelled", "cancel-finishing", "scan-failure", "selection-change"] {
             try await orchestration(scenario)
         }
         print("RuntimeUpgradeAgentsTests passed")
@@ -44,6 +45,10 @@ struct RuntimeUpgradeAgentsTests {
         }
         if CommandLine.arguments.dropFirst() == ["service", "stop"] {
             try! Data().write(to: directory.appendingPathComponent("stop-called"))
+            if scenario.hasPrefix("terminal-"), FileManager.default.fileExists(atPath: directory.appendingPathComponent("terminal").path) {
+                // The live client would respawn a stopped server.
+                return
+            }
             if scenario == "stop-failure" { print("fixture stop failed"); exit(3) }
             if scenario == "cancelled" { sleep(30) }
             if scenario != "respawn" { try? FileManager.default.removeItem(at: directory.appendingPathComponent("running")) }
@@ -56,13 +61,14 @@ struct RuntimeUpgradeAgentsTests {
 
     static func identification() {
         let processes: [RuntimeUpgradeAgents.ProcessIdentity] = [
-            .init(pid: 21, uid: 501, executable: "/installed/opencode"),
+            .init(pid: 21, uid: 501, executable: "/installed/opencode", terminalStart: .init(seconds: 100, microseconds: 42)),
             .init(pid: 22, uid: 502, executable: "/installed/opencode"),
             .init(pid: 23, uid: 501, executable: "/unrelated/opencode"),
             .init(pid: 24, uid: 501, executable: "/installed/amp"),
         ]
         let found = RuntimeUpgradeAgents.match(processes, entries: ["/installed/opencode": .openCode, "/installed/amp": .amp], uid: 501)
         expect(found.map(\.pid) == [21, 24], "only exact installed executable paths belonging to this account block")
+        expect(found.first?.terminalStart == .init(seconds: 100, microseconds: 42), "the terminal client retains its original start time")
         for version in ["2.2.5", "v2.2.5", "opencode v2.3.2", "opencode 2.3.0-beta.1\n"] {
             expect(RuntimeUpgradeAgents.isV2(version), "V2 recognized: \(version)")
         }
@@ -77,7 +83,9 @@ struct RuntimeUpgradeAgentsTests {
                "the real installer failure must be visible instead of generic exit 1")
         let blocked = RuntimeUpgradeAgents.blocked([.init(kind: .openCode, pid: 21, executable: "/installed/opencode")])
         expect(blocked.runtimeUpgradeNeedsOpenCodeStop, "typed stop action is offered for OpenCode only")
-        expect(RuntimeUpgradeAgents.failureSummary(blocked.output)?.contains("background server") == true, "preflight guidance explains why closing the window is insufficient")
+        let summary = RuntimeUpgradeAgents.failureSummary(blocked.output)
+        expect(summary?.contains("background server") == true && summary?.contains("PID 21") == true,
+               "preflight guidance explains the server and shows the blocking PID")
         expect(!RuntimeUpgradeAgents.blocked([.init(kind: .amp, pid: 24, executable: "/installed/amp")]).runtimeUpgradeNeedsOpenCodeStop,
                "Amp cannot be stopped using OpenCode's service command")
     }
@@ -100,6 +108,51 @@ struct RuntimeUpgradeAgentsTests {
         expect(found.contains { $0.pid == process.processIdentifier && $0.kind == .openCode }, "kernel process scan finds a detached/background-style native OpenCode executable")
     }
 
+    static func nativeTerminalTermination() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("upgrade-terminal-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let agent = root.appendingPathComponent("opencode")
+        try fm.copyItem(at: Bundle.main.executableURL!, to: agent)
+        let originalPath = ProcessInfo.processInfo.environment["PATH"]
+        setenv("PATH", root.path, 1)
+        defer {
+            if let originalPath { setenv("PATH", originalPath, 1) } else { unsetenv("PATH") }
+        }
+        let input = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        process.arguments = ["-q", "/dev/null", agent.path, "--hold"]
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        let canonical = RuntimeUpgradeAgents.installedEntries(home: root.path, path: root.path)
+        var client: RuntimeUpgradeAgent?
+        for _ in 0..<40 {
+            client = try RuntimeUpgradeAgents.running(home: root.path, path: root.path).first {
+                canonical[$0.executable] == .openCode && $0.terminalStart != nil
+            }
+            if client != nil { break }
+            usleep(50_000)
+        }
+        guard let client, let start = client.terminalStart else { throw CocoaError(.fileReadUnknown) }
+        var stale = client
+        stale.terminalStart = .init(seconds: start.seconds - 1, microseconds: start.microseconds)
+        expect(!RuntimeUpgradeAgents.terminateOpenCodeTerminal(stale), "a stale start time cannot signal a real terminal client")
+        expect(RuntimeUpgradeAgents.terminateOpenCodeTerminal(client), "a verified OpenCode executable in a controlling terminal receives SIGTERM")
+        for _ in 0..<40 {
+            if !process.isRunning { return }
+            usleep(50_000)
+        }
+        expect(!process.isRunning, "the verified terminal process exited after graceful stop")
+    }
+
     static func orchestration(_ scenario: String) async throws {
         let fm = FileManager.default
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".defenseclawmac-agent-upgrade-test-" + UUID().uuidString)
@@ -111,6 +164,9 @@ struct RuntimeUpgradeAgentsTests {
         try fm.copyItem(at: Bundle.main.executableURL!, to: agent)
         try Data(scenario.utf8).write(to: root.appendingPathComponent("scenario"))
         try Data().write(to: root.appendingPathComponent("running"))
+        let terminal = root.appendingPathComponent("terminal")
+        let signal = root.appendingPathComponent("terminal-signalled")
+        if scenario.hasPrefix("terminal-") { try Data().write(to: terminal) }
         let cli = bin.appendingPathComponent("defenseclaw")
         try Data("#!/bin/sh\n/usr/bin/touch \"$DEFENSECLAW_HOME/upgrade-ran\"\nprintf 'fixture installer completed\\n'\n".utf8).write(to: cli)
         _ = chmod(cli.path, 0o700)
@@ -119,8 +175,23 @@ struct RuntimeUpgradeAgentsTests {
         let calls = UpgradeTestCalls()
         let runner = CLIRunner(context: context, upgradeAgents: {
             if scenario == "scan-failure" { throw CocoaError(.fileReadUnknown) }
-            if !FileManager.default.fileExists(atPath: root.appendingPathComponent("running").path) { return [] }
-            return [.init(kind: scenario == "amp" ? .amp : .openCode, pid: 21, executable: agent.path)]
+            let fm = FileManager.default
+            var agents: [RuntimeUpgradeAgent] = []
+            if fm.fileExists(atPath: root.appendingPathComponent("running").path) {
+                agents.append(.init(kind: scenario == "amp" ? .amp : .openCode, pid: 21, executable: agent.path))
+            }
+            if fm.fileExists(atPath: terminal.path) {
+                let replaced = fm.fileExists(atPath: root.appendingPathComponent("terminal-replacement").path)
+                agents.append(.init(kind: .openCode, pid: 22, executable: agent.path,
+                    terminalStart: .init(seconds: replaced ? 200 : 100, microseconds: 0)))
+            }
+            return agents
+        }, terminateOpenCodeTerminal: { agent in
+            expect(agent.pid == 22 && agent.terminalStart?.seconds == 100, "only the original terminal should receive SIGTERM")
+            try! Data().write(to: signal)
+            if scenario == "terminal-refuses" { return false }
+            try! FileManager.default.removeItem(at: terminal)
+            return true
         }, administratorEnabled: { true }, administratorExecutor: { action, _, _ in
             await calls.record(action)
             return CLIResult(exitCode: 0, output: "fixture gateway \(action.rawValue)\n")
@@ -128,7 +199,10 @@ struct RuntimeUpgradeAgentsTests {
         let id = UUID()
         let task = Task {
             await runner.run(binary: cli.path, arguments: ["upgrade", "--yes", "--version", "1.0.10"],
-                stopOpenCodeForUpgrade: scenario != "blocked", runID: id, onLine: { line in
+                stopOpenCodeForUpgrade: scenario != "blocked" && scenario != "terminal-blocked", runID: id, onLine: { line in
+                    if scenario == "terminal-replaced", line.contains("Closing OpenCode terminal") {
+                        try! Data().write(to: root.appendingPathComponent("terminal-replacement"))
+                    }
                     if scenario == "cancel-finishing", line.contains("fixture service stopped") {
                         try? await Task.sleep(for: .milliseconds(200))
                         let disposition = await runner.cancel(runID: id)
@@ -154,7 +228,7 @@ struct RuntimeUpgradeAgentsTests {
         let ran = fm.fileExists(atPath: runtime.appendingPathComponent("upgrade-ran").path)
         let stopped = fm.fileExists(atPath: root.appendingPathComponent("stop-called").path)
         let actions = await calls.actions
-        if scenario == "success" {
+        if ["success", "terminal-then-service"].contains(scenario) {
             expect(result.succeeded && ran && stopped && actions == [.stop, .restart], "confirmed stop precedes installer and gateway recovery")
         } else {
             expect(!result.succeeded && !ran && actions.isEmpty, "\(scenario): preflight failure leaves runtime and gateway untouched")
@@ -163,6 +237,15 @@ struct RuntimeUpgradeAgentsTests {
             }
             if scenario == "blocked" || scenario == "respawn" { expect(result.runtimeUpgradeNeedsOpenCodeStop, "retry remains actionable") }
             if scenario == "cancelled" || scenario == "cancel-finishing" { expect(result.cancelled, "cancelled service stop cancels the entire upgrade") }
+        }
+        if scenario.hasPrefix("terminal-") {
+            let shouldSignal = ["terminal-then-service", "terminal-refuses"].contains(scenario)
+            expect(fm.fileExists(atPath: signal.path) == shouldSignal, "\(scenario): only the confirmed original client gets SIGTERM")
+            expect(stopped == (scenario == "terminal-then-service"), "\(scenario): service stop only runs after the terminal client exits")
+            if scenario != "terminal-then-service" {
+                expect(result.runtimeUpgradeNeedsOpenCodeStop && result.output.contains("terminal session (PID 22)"),
+                    "\(scenario): report the specific terminal client")
+            }
         }
         let resumed = await runner.run(binary: "/usr/bin/true", arguments: [], mutation: false)
         expect(resumed.succeeded, "\(scenario): exclusivity released after preparation")

@@ -549,6 +549,7 @@ actor CLIRunner {
     private var installationContext: InstallationContext
 
     private let upgradeAgents: @Sendable () async throws -> [RuntimeUpgradeAgent]
+    private let terminateOpenCodeTerminal: @Sendable (RuntimeUpgradeAgent) -> Bool
     private let administratorEnabled: @Sendable () -> Bool
     private let administratorExecutor: @Sendable (GatewayAdminAction, InstallationContext, GatewayAdministratorOperation) async -> CLIResult
 
@@ -556,6 +557,9 @@ actor CLIRunner {
         context: InstallationContext = .resolve(),
         upgradeAgents: @escaping @Sendable () async throws -> [RuntimeUpgradeAgent] = {
             try await Task.detached(priority: .utility) { try RuntimeUpgradeAgents.running() }.value
+        },
+        terminateOpenCodeTerminal: @escaping @Sendable (RuntimeUpgradeAgent) -> Bool = {
+            RuntimeUpgradeAgents.terminateOpenCodeTerminal($0)
         },
         administratorEnabled: @escaping @Sendable () -> Bool = {
             UserDefaults.standard.bool(forKey: GatewayAdministratorClient.preferenceKey)
@@ -566,6 +570,7 @@ actor CLIRunner {
     ) {
         self.installationContext = context
         self.upgradeAgents = upgradeAgents
+        self.terminateOpenCodeTerminal = terminateOpenCodeTerminal
         self.administratorEnabled = administratorEnabled
         self.administratorExecutor = administratorExecutor
     }
@@ -1157,12 +1162,36 @@ actor CLIRunner {
             guard stopOpenCode, agents.allSatisfy({ $0.kind == .openCode }) else {
                 return RuntimeUpgradeAgents.blocked(agents)
             }
-            for executable in Set(agents.map(\.executable)).sorted() {
-                // A fresh scan checks current ownership and installed launcher identity;
-                // never stop a PID, use PATH to choose another version, or elevate OpenCode.
+            // The foreground client can restart the service after `service stop`.
+            // Close the clients from this confirmed retry before stopping the service.
+            let terminals = agents.filter { $0.terminalStart != nil }
+            if !terminals.isEmpty {
+                if let onLine { await onLine("Closing OpenCode terminal sessions before stopping its background server…") }
                 agents = try await upgradeAgents()
                 if let result = cancelled() { return result }
                 guard agents.allSatisfy({ $0.kind == .openCode }) else { return RuntimeUpgradeAgents.blocked(agents) }
+                for terminal in terminals where agents.contains(terminal) {
+                    _ = terminateOpenCodeTerminal(terminal)
+                }
+                for attempt in 0..<15 {
+                    agents = try await upgradeAgents()
+                    if let result = cancelled() { return result }
+                    if !agents.contains(where: { $0.terminalStart != nil }) { break }
+                    if attempt < 14 { try await Task.sleep(for: .milliseconds(200)) }
+                }
+                if agents.contains(where: { $0.terminalStart != nil }) {
+                    return RuntimeUpgradeAgents.blocked(agents, afterStop: true)
+                }
+            }
+            guard agents.allSatisfy({ $0.kind == .openCode }) else { return RuntimeUpgradeAgents.blocked(agents) }
+            for executable in Set(agents.map(\.executable)).sorted() {
+                // Stop the detached service through the verified executable that
+                // is still running. A new terminal client must exit first.
+                agents = try await upgradeAgents()
+                if let result = cancelled() { return result }
+                guard agents.allSatisfy({ $0.kind == .openCode && $0.terminalStart == nil }) else {
+                    return RuntimeUpgradeAgents.blocked(agents, afterStop: true)
+                }
                 guard agents.contains(where: { $0.executable == executable }) else { continue }
                 let version = await runProcess(binary: executable, arguments: ["--version"],
                     standardInput: nil, environment: [:], mutation: false, executionID: executionID,
@@ -1175,7 +1204,9 @@ actor CLIRunner {
                 // The version probe is a suspension point: revalidate before mutation.
                 agents = try await upgradeAgents()
                 if let result = cancelled() { return result }
-                guard agents.allSatisfy({ $0.kind == .openCode }) else { return RuntimeUpgradeAgents.blocked(agents) }
+                guard agents.allSatisfy({ $0.kind == .openCode && $0.terminalStart == nil }) else {
+                    return RuntimeUpgradeAgents.blocked(agents, afterStop: true)
+                }
                 guard agents.contains(where: { $0.executable == executable }) else { continue }
                 if let onLine { await onLine("Stopping OpenCode's background server before upgrading…") }
                 if let result = cancelled() { return result }
@@ -1201,7 +1232,7 @@ actor CLIRunner {
                 }
                 if attempt < 14 { try await Task.sleep(for: .milliseconds(200)) }
             }
-            return RuntimeUpgradeAgents.blocked(agents)
+            return RuntimeUpgradeAgents.blocked(agents, afterStop: true)
         } catch {
             if let result = cancelled() { return result }
             return CLIResult(exitCode: 75, output: "Runtime upgrade paused before installation: Could not check running agents. Quit OpenCode and Amp, then retry the runtime upgrade. Nothing was installed.\n")

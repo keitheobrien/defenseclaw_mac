@@ -582,7 +582,7 @@ struct RuntimeUpgradeOpenCodeButton: View {
                 Button("Stop and Upgrade") { appState.stopOpenCodeAndUpgrade(request) }
                 Button("Cancel", role: .cancel) { }
             } message: { request in
-                Text("Save your work and quit OpenCode windows and terminal sessions first. DefenseClaw Mac will stop your OpenCode background server, interrupting active OpenCode work, and install runtime \(request.release.version). You can reopen OpenCode when the upgrade finishes.")
+                Text("Save your work first. DefenseClaw Mac will close verified OpenCode terminal sessions and stop the background server. This interrupts active OpenCode work. Close any OpenCode windows that could restart it. DefenseClaw Mac will then install runtime \(request.release.version). You can reopen OpenCode when the upgrade finishes.")
             }
     }
 }
