@@ -46,8 +46,12 @@ struct SandboxVaultEntry: Identifiable, Hashable, Sendable {
     /// Captured from a sandbox and not yet confirmed as the person's own.
     var unconfirmed: Bool { status == "unconfirmed" }
 
+    /// Only an entry the list marks `manual` was added by the person; any
+    /// other source reads as captured, as the TUI's detail line does
+    /// (vault_state.VaultPanelModel.detail_line), so an entry of a source
+    /// this build does not know is never passed off as the person's own.
     var sourceText: String {
-        source == "captured" ? "captured from \(capturedFrom.isEmpty ? "a sandbox" : capturedFrom)" : "added by you"
+        source == "manual" ? "added by you" : "captured from \(capturedFrom.isEmpty ? "a sandbox" : capturedFrom)"
     }
 
     func lastUsedText(now: Date = Date()) -> String {

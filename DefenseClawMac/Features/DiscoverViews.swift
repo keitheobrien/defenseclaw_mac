@@ -45,6 +45,12 @@ struct InventoryView: View {
     @State private var lastScan: Date?
     /// The IDE plugin inventory stopped at its bound (the tab reads "N+").
     @State private var idePluginsPartial = false
+    /// The TUI's fast scope (`o`): the next scan covers skills, plugins and
+    /// MCP servers only (inventory_state.toggle_fast_scan).
+    @State private var fastScan = false
+    /// The scope the listed snapshot was scanned with.
+    @State private var lastScanWasFast = false
+    @State private var selectedSummaryID: String?
 
     init(initialCategory: InventoryCategory? = nil) {
         _tab = State(initialValue: initialCategory?.rawValue ?? "Summary")
@@ -63,9 +69,11 @@ struct InventoryView: View {
             // "unknown" chip must not also catch "client side".
             if item.category == .idePlugins, statusFilter != "all", statusFilter != "ai extension" {
                 if item.status != statusFilter { return false }
-            } else {
-                let state = "\(item.status) \(item.verdict) \(item.detail)".lowercased()
-                if statusFilter != "all", !state.contains(statusFilter) { return false }
+            } else if statusFilter != "all", item.category == .idePlugins {
+                // "AI" on IDE plugins reads the row's AI-extension mark.
+                if !item.detail.lowercased().contains(statusFilter) { return false }
+            } else if statusFilter != "all", !RuntimeV1Inventory.statusFilterMatches(item, filter: statusFilter) {
+                return false
             }
             guard !search.isEmpty else { return true }
             let fields = item.fields.map { "\($0.label) \($0.value)" }.joined(separator: " ")
@@ -117,7 +125,8 @@ struct InventoryView: View {
                         FilterChipRow("Status", options: statusOptions, selection: $statusFilter)
                     }
                     if let lastScan {
-                        Text("Last scan: \(DCDates.relative(lastScan))")
+                        Text("Last scan: \(DCDates.relative(lastScan))"
+                             + (lastScanWasFast ? " · \(RuntimeV1Inventory.fastScanCategories.joined(separator: ", ")) (fast)" : ""))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         StaleBadge(date: lastScan)
@@ -187,17 +196,24 @@ struct InventoryView: View {
             }
         }
         .dcInspector(isPresented: Binding(
-            get: { selectedItem != nil },
-            set: { if !$0 { selectedID = nil } }
+            get: { selectedItem != nil || selectedSummary != nil },
+            set: { if !$0 { selectedID = nil; selectedSummaryID = nil } }
         )) {
             if let item = selectedItem {
                 inventoryInspector(item)
+            } else if let summary = selectedSummary {
+                summaryInspector(summary)
             }
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search inventory")
         .toolbar {
             ToolbarItemGroup {
                 InventoryConnectorChip()
+                Toggle(isOn: $fastScan) {
+                    Label("Fast Scan", systemImage: "hare")
+                }
+                .disabled(scanning)
+                .dcQuickHelp("Next scan covers skills, plugins and MCP servers only")
                 Button {
                     scan()
                 } label: {
@@ -213,6 +229,7 @@ struct InventoryView: View {
         .onChange(of: tab) {
             statusFilter = "all"
             selectedID = nil
+            selectedSummaryID = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in scan() }
     }
@@ -242,7 +259,7 @@ struct InventoryView: View {
                     systemImage: "shippingbox"
                 )
             } else {
-                Table(scopedSummaries) {
+                Table(scopedSummaries, selection: $selectedSummaryID) {
                     TableColumn("Connector", value: \.connector)
                     TableColumn("Total") { Text("\($0.total)") }.width(55)
                     TableColumn("Skills") { Text("\($0.counts[.skills, default: 0])") }.width(55)
@@ -258,6 +275,26 @@ struct InventoryView: View {
                     }
                 }
             }
+        }
+        .padding(12)
+    }
+
+    private var selectedSummary: InventoryConnectorSummary? {
+        guard tab == "Summary", let selectedSummaryID else { return nil }
+        return scopedSummaries.first { $0.id == selectedSummaryID }
+    }
+
+    /// The TUI's Summary for one connector snapshot
+    /// (inventory_state.summary_table_rows).
+    private func summaryInspector(_ summary: InventoryConnectorSummary) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            DCInspectorHeader(friendlyConnectorName(summary.connector), onClose: { selectedSummaryID = nil }) {
+                Text("Summary").font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                KeyValueGrid(pairs: summary.details.map { ($0.label, $0.value) })
+            }
+            Spacer()
         }
         .padding(12)
     }
@@ -298,12 +335,12 @@ struct InventoryView: View {
         error = nil
         warning = nil
         let generation = appState.installationGeneration
+        let fast = fastScan && !appState.activeConnectorNames.isEmpty
         Task {
             let result = await appState.runCommand(
-                title: "Scan inventory",
-                arguments: appState.activeConnectorNames.isEmpty
-                    ? ["aibom", "scan", "--json", "--only", "ide_plugins"]
-                    : ["aibom", "scan", "--json"],
+                title: fast ? "Scan inventory (fast)" : "Scan inventory",
+                arguments: RuntimeV1Inventory.scanArguments(
+                    hasActiveConnector: !appState.activeConnectorNames.isEmpty, fast: fast),
                 category: "scan",
                 origin: "Inventory",
                 successEffects: ["Inventory snapshot refreshed"]
@@ -322,6 +359,7 @@ struct InventoryView: View {
                 return
             }
             items = parsed.documents.flatMap(Self.rows(from:))
+            lastScanWasFast = fast
             var seen = Set<String>()
             let ideRows = parsed.documents.flatMap(RuntimeV1Inventory.ideRows).filter { seen.insert($0.id).inserted }
             items += ideRows
@@ -453,7 +491,8 @@ struct InventoryView: View {
                 .skills: arrayCount("skills"), .plugins: arrayCount("plugins"), .mcps: arrayCount("mcp"),
                 .agents: arrayCount("agents"), .tools: arrayCount("tools"),
                 .providers: arrayCount("model_providers"), .memories: arrayCount("memory"),
-            ]
+            ],
+            details: RuntimeV1Inventory.summaryRows(doc)
         )
     }
 
@@ -485,6 +524,9 @@ struct AIDiscoveryView: View {
     @State private var loaded = false
     @State private var scanRequested = false
     @State private var discoveryTab = "products"
+    @State private var confirmingDisable = false
+    @State private var exporting = false
+    @State private var exportMessage: String?
 
     /// Grouped rows filtered like the TUI's `_apply_filter`, including local
     /// model identity without treating status/format as search dimensions.
@@ -504,6 +546,13 @@ struct AIDiscoveryView: View {
                 "AI discovery unavailable",
                 "Ensure the gateway is running and the macOS app is connected to it.",
                 "sparkle.magnifyingglass"
+            )
+        }
+        if snapshot.restartPending {
+            return (
+                "AI discovery is waiting for a gateway restart",
+                "Discovery is on in config.yaml, but the running gateway has not started it. Use Apply (Restart Gateway) above.",
+                "arrow.clockwise.circle"
             )
         }
         if !snapshot.enabled {
@@ -544,6 +593,10 @@ struct AIDiscoveryView: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(Cisco.red).padding(6)
             }
+            if let exportMessage {
+                Label(exportMessage, systemImage: "square.and.arrow.up")
+                    .font(.caption).foregroundStyle(.secondary).padding(6)
+            }
             Picker("Discoveries", selection: $discoveryTab) {
                 Text("Products (\(snapshot.productRows.count))").tag("products")
                 Text("Models (\(snapshot.modelRows.count))").tag("models")
@@ -579,7 +632,7 @@ struct AIDiscoveryView: View {
                 Button {
                     run(primaryAction)
                 } label: {
-                    Label(primaryAction.label, systemImage: primaryAction.systemImage)
+                    Label(primaryAction.label(restartPending: snapshot.restartPending), systemImage: primaryAction.systemImage)
                 }
                 .disabled(
                     scanning
@@ -587,7 +640,26 @@ struct AIDiscoveryView: View {
                         || !loaded
                         || !appState.installationMutationsAllowed
                 )
-                .dcQuickHelp(primaryAction.label)
+                .dcQuickHelp(primaryAction.help(restartPending: snapshot.restartPending))
+                // The TUI's `d` while discovery is on: turn it off. It stops
+                // the service and restarts the gateway, so it is confirmed.
+                if loaded, snapshot.enabled {
+                    Button {
+                        confirmingDisable = true
+                    } label: {
+                        Label(AIDiscoveryPrimaryAction.disable.label, systemImage: AIDiscoveryPrimaryAction.disable.systemImage)
+                    }
+                    .disabled(scanning || !appState.gatewayReachable || !appState.installationMutationsAllowed)
+                    .dcQuickHelp(AIDiscoveryPrimaryAction.disable.label)
+                }
+                // The TUI's `e`: save the AI usage snapshot as JSON.
+                Button {
+                    exportSnapshot()
+                } label: {
+                    Label("Export JSON", systemImage: "square.and.arrow.up")
+                }
+                .disabled(exporting || !loaded)
+                .dcQuickHelp("Export the AI usage snapshot as JSON")
                 Button {
                     Task { await load() }
                 } label: {
@@ -595,6 +667,12 @@ struct AIDiscoveryView: View {
                 }
                 .dcQuickHelp("Refresh AI Discovery results")
             }
+        }
+        .confirmationDialog("Disable AI Discovery?", isPresented: $confirmingDisable, titleVisibility: .visible) {
+            Button("Disable AI Discovery", role: .destructive) { run(.disable) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(AIDiscoveryPrimaryAction.disableConsequence)
         }
         .task(id: appState.installationGeneration) {
             snapshot = AIUsageSnapshot()
@@ -833,8 +911,11 @@ struct AIDiscoveryView: View {
     private func load() async {
         let installationGeneration = appState.installationGeneration
         do {
-            let freshSnapshot = try await appState.gateway.aiUsage()
+            var freshSnapshot = try await appState.gateway.aiUsage()
             guard installationGeneration == appState.installationGeneration else { return }
+            // Tell "off in config" apart from "on in config, gateway not
+            // restarted" (app._fetch_ai_usage_snapshot): the config default is off.
+            freshSnapshot.configuredEnabled = appState.config.raw["ai_discovery.enabled"]?.bool ?? false
             snapshot = freshSnapshot
             loaded = true
             error = nil
@@ -849,6 +930,42 @@ struct AIDiscoveryView: View {
         guard !scanning else { return }
         scanRequested = true
         Task { await fulfillScanRequest() }
+    }
+
+    /// Export JSON (app._export_ai_discovery_snapshot): the AI usage snapshot
+    /// from the running sidecar, read with the read-only `agent usage --json`
+    /// (recorded in Activity) and written where the user chooses.
+    private func exportSnapshot() {
+        guard !exporting, loaded else { return }
+        exporting = true
+        exportMessage = nil
+        let generation = appState.installationGeneration
+        Task {
+            defer { exporting = false }
+            let result = await appState.runCommand(
+                title: "Export AI usage snapshot",
+                arguments: AIDiscoveryPrimaryAction.exportArguments,
+                mutation: false,
+                category: "info",
+                origin: "AI Discovery"
+            )
+            guard generation == appState.installationGeneration else { return }
+            guard result.succeeded, !result.outputTruncated,
+                  let document = InventoryOutputParser.firstJSONObject(in: result.output),
+                  let data = try? JSONSerialization.data(withJSONObject: document, options: [.prettyPrinted, .sortedKeys]) else {
+                exportMessage = "AI export failed: the runtime did not return an AI usage snapshot. See Activity."
+                return
+            }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = AIDiscoveryPrimaryAction.exportFileName()
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+                exportMessage = "Exported AI usage snapshot to \(url.path)"
+            } catch {
+                exportMessage = "AI export failed: \(error.localizedDescription)"
+            }
+        }
     }
 
     private func fulfillScanRequest() async {
@@ -925,13 +1042,22 @@ struct RegistriesView: View {
     @State private var selectedEntryID: String?
     @State private var search = ""
     @State private var registryRequiredByType: [String: Bool] = [:]
+    @State private var assetPolicyState: (enabled: Bool, mode: String) = (false, "observe")
     @State private var registryDataDirectory: URL?
     @State private var running = false
     @State private var error: String?
     @State private var status: String?
     @State private var sourcePendingRemoval: RegistrySource?
     @State private var entryPendingRejection: RegistryEntry?
+    @State private var entryPendingApproval: RegistryEntry?
+    /// Asset type ("skill" / "mcp") whose registry requirement is being toggled.
+    @State private var requirementPendingType: String?
     @State private var showingAddSource = false
+    /// The entry a Skills/MCPs row asked to see (the TUI's `R`): the Entries
+    /// list is narrowed to it until the banner is dismissed or the tab changes
+    /// (RegistriesPanelModel.focus_entry).
+    @State private var focusedEntry: RegistryEntryFocus?
+    @State private var keepSelectionOnTabChange = false
 
     private var filteredSources: [RegistrySource] {
         guard !search.isEmpty else { return snapshot.sources }
@@ -946,6 +1072,7 @@ struct RegistriesView: View {
         let approvedOnly = tab == .approved
         return snapshot.entries.filter { entry in
             if approvedOnly && !entry.approved { return false }
+            if tab == .entries, let focusedEntry, entry.type != focusedEntry.type || entry.name != focusedEntry.name { return false }
             guard !search.isEmpty else { return true }
             let query = search.lowercased()
             return "\(entry.sourceID) \(entry.name) \(entry.type) \(entry.status) \(entry.severity) \(entry.location)"
@@ -1012,13 +1139,16 @@ struct RegistriesView: View {
                     )
                     .dcQuickHelp("Remove Selected Source")
                 } else {
+                    // Approving promotes an entry into policy even without a
+                    // clean scan, so it is confirmed with the runtime's wording
+                    // (panels/registries.approve_entry_intent).
                     Button {
-                        if let entry = selectedEntry { approve(entry) }
+                        entryPendingApproval = selectedEntry
                     } label: {
                         Label("Approve", systemImage: "checkmark.seal")
                     }
                     .disabled(
-                        selectedEntry == nil
+                        !selectedEntryActionable
                             || running
                             || !appState.installationMutationsAllowed
                     )
@@ -1030,24 +1160,27 @@ struct RegistriesView: View {
                         Label("Reject", systemImage: "xmark.seal")
                     }
                     .disabled(
-                        selectedEntry == nil
+                        !selectedEntryActionable
                             || running
                             || !appState.installationMutationsAllowed
                     )
                     .dcQuickHelp("Reject selected registry entry")
-
-                    Button {
-                        if let entry = selectedEntry { toggleRequirement(for: entry) }
-                    } label: {
-                        Label(requirementActionLabel, systemImage: "lock.shield")
-                    }
-                    .disabled(
-                        !selectedEntrySupportsRequirement
-                            || running
-                            || !appState.installationMutationsAllowed
-                    )
-                    .dcQuickHelp(requirementActionLabel)
                 }
+
+                // The TUI's `e`: approval is required per content type, so a
+                // selected source's content type is enough
+                // (panels/registries.RegistriesPanelModel.handle_key).
+                Button {
+                    requirementPendingType = requirementAssetType
+                } label: {
+                    Label(requirementActionLabel, systemImage: "lock.shield")
+                }
+                .disabled(
+                    requirementAssetType == nil
+                        || running
+                        || !appState.installationMutationsAllowed
+                )
+                .dcQuickHelp(requirementActionLabel)
 
                 Button {
                     syncSelected()
@@ -1084,9 +1217,17 @@ struct RegistriesView: View {
         }
         .task { await load() }
         .onChange(of: tab) { _, _ in
+            if keepSelectionOnTabChange {
+                keepSelectionOnTabChange = false
+                return
+            }
             search = ""
             selectedSourceID = nil
             selectedEntryID = nil
+            focusedEntry = nil
+        }
+        .onChange(of: appState.registryEntryFocus) { _, focus in
+            if focus != nil { Task { await load() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in Task { await load() } }
         .sheet(isPresented: $showingAddSource) {
@@ -1108,7 +1249,7 @@ struct RegistriesView: View {
             }
             Button("Cancel", role: .cancel) { sourcePendingRemoval = nil }
         } message: {
-            Text("The source, its cache, and policy rules promoted from it will be removed.")
+            Text(RegistryPresentation.removeConsequence(sourceID: sourcePendingRemoval?.id ?? ""))
         }
         .confirmationDialog(
             "Reject \(entryPendingRejection?.name ?? "")?",
@@ -1124,7 +1265,40 @@ struct RegistriesView: View {
             }
             Button("Cancel", role: .cancel) { entryPendingRejection = nil }
         } message: {
-            Text("Rejected entries remain blocked during future registry syncs.")
+            Text(RegistryPresentation.rejectConsequence(name: entryPendingRejection?.name ?? ""))
+        }
+        .confirmationDialog(
+            "Approve \(entryPendingApproval?.name ?? "")?",
+            isPresented: Binding(
+                get: { entryPendingApproval != nil },
+                set: { if !$0 { entryPendingApproval = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Approve Entry") {
+                if let entry = entryPendingApproval { approve(entry) }
+                entryPendingApproval = nil
+            }
+            Button("Cancel", role: .cancel) { entryPendingApproval = nil }
+        } message: {
+            Text(RegistryPresentation.approveConsequence(name: entryPendingApproval?.name ?? ""))
+        }
+        .confirmationDialog(
+            requirementDialogTitle,
+            isPresented: Binding(
+                get: { requirementPendingType != nil },
+                set: { if !$0 { requirementPendingType = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(requirementPendingType.map { registryRequiredByType[$0] == true } == true
+                   ? "Make Registry Optional" : "Require Registry") {
+                if let type = requirementPendingType { toggleRequirement(type: type) }
+                requirementPendingType = nil
+            }
+            Button("Cancel", role: .cancel) { requirementPendingType = nil }
+        } message: {
+            Text(requirementDialogMessage)
         }
     }
 
@@ -1203,7 +1377,9 @@ struct RegistriesView: View {
             TableColumn("Status") { entry in StatePill(raw: entry.status.isEmpty ? "unknown" : entry.status) }
                 .width(90)
             TableColumn("Severity") { entry in
-                Text(entry.severity.isEmpty ? "—" : entry.severity.uppercased())
+                // The word `mcp list` uses: CLEAN, not INFO, with no findings
+                // (panels/registries.entry_severity_label).
+                Text(RegistryPresentation.severityLabel(entry).uppercased())
                     .font(.dcCell.weight(.semibold))
                     .foregroundStyle(severityColor(entry.severity))
             }
@@ -1247,7 +1423,7 @@ struct RegistriesView: View {
                     ("Fetched", source.fetchedAt.isEmpty ? "—" : source.fetchedAt),
                     ("Publisher", source.publisher.isEmpty ? "—" : source.publisher),
                     ("Entries", "\(source.entryCount)"),
-                    ("Verdicts", "\(source.cleanCount) clean, \(source.warningCount) warning, \(source.blockedCount) blocked, \(source.errorCount) error"),
+                    ("Verdicts", "\(source.cleanCount) clean, \(source.warningCount) warning, \(source.blockedCount) blocked, \(source.errorCount) error, \(source.rejectedCount) rejected"),
                     ("Cache", cachePath(for: source)),
                 ])
                 Spacer()
@@ -1256,19 +1432,24 @@ struct RegistriesView: View {
         } else if let entry = selectedEntry {
             VStack(alignment: .leading, spacing: 12) {
                 inspectorHeader(entry.name)
+                // panels/registries.entry_detail_info: URL, Source URL and
+                // Location are separate facts, and a failed scan names its cause.
                 KeyValueGrid(pairs: [
                     ("Source", entry.sourceID),
                     ("Type", entry.type),
-                    ("Status", entry.status.isEmpty ? "—" : entry.status),
-                    ("Severity", entry.severity.isEmpty ? "—" : entry.severity.uppercased()),
+                    ("Status", RegistryPresentation.statusLabel(entry.status)),
+                    ("Severity", RegistryPresentation.severityLabel(entry).uppercased()),
                     ("Findings", "\(entry.findings)"),
                     ("Approved", entry.approved ? "yes" : "no"),
                     ("Rejected", entry.rejected ? "yes" : "no"),
-                    ("Transport", entry.transport.isEmpty ? "—" : entry.transport),
-                    ("Command", entry.command.isEmpty ? "—" : entry.command),
-                    ("Arguments", entry.arguments.isEmpty ? "—" : entry.arguments.joined(separator: " ")),
-                    ("Location", entry.location.isEmpty ? "—" : entry.location),
-                ])
+                    ("Transport", entry.transport.isEmpty ? "-" : entry.transport),
+                    ("Command", entry.command),
+                    ("Arguments", entry.arguments.joined(separator: " ")),
+                    ("URL", entry.url),
+                    ("Source URL", entry.sourceURL),
+                    ("Location", entry.location == entry.url ? "" : entry.location),
+                    ("Error", entry.error),
+                ].filter { !$0.1.isEmpty })
                 Spacer()
             }
             .padding(12)
@@ -1290,6 +1471,7 @@ struct RegistriesView: View {
             Button {
                 error = nil
                 status = nil
+                focusedEntry = nil
             } label: {
                 Image(systemName: "xmark")
             }
@@ -1315,12 +1497,43 @@ struct RegistriesView: View {
         guard installationGeneration == appState.installationGeneration else { return }
         registryDataDirectory = dataDirectory
         snapshot = freshSnapshot
-        registryRequiredByType = config.registryRequiredByType
+        // Every active connector must effectively require it
+        // (RegistriesPanelModel._registry_required): a connector's own
+        // override can differ from the global default.
+        registryRequiredByType = Dictionary(uniqueKeysWithValues: RegistryCLIArguments.requirableTypes.map { type in
+            (type, RegistryPresentation.registryRequired(raw: config.raw, assetType: type, connectors: appState.activeConnectorNames))
+        })
+        assetPolicyState = RegistryPresentation.assetPolicyState(raw: config.raw)
         if let selected = selectedSourceID, !snapshot.sources.contains(where: { $0.id == selected }) {
             selectedSourceID = nil
         }
         if let selected = selectedEntryID, !snapshot.entries.contains(where: { $0.id == selected }) {
             selectedEntryID = nil
+        }
+        applyPendingFocus()
+    }
+
+    /// Switch to Entries and show the entry a Skills/MCPs row asked for, or
+    /// say it is not from a registry (RegistriesPanelModel.focus_entry,
+    /// app._apply_catalog_action).
+    private func applyPendingFocus() {
+        guard let focus = appState.registryEntryFocus else { return }
+        appState.registryEntryFocus = nil
+        search = ""
+        selectedSourceID = nil
+        error = nil
+        if tab != .entries {
+            keepSelectionOnTabChange = true
+            tab = .entries
+        }
+        if let match = snapshot.entries.first(where: { $0.type == focus.type && $0.name == focus.name }) {
+            focusedEntry = focus
+            selectedEntryID = match.id
+            status = focus.statusMessage(found: true)
+        } else {
+            focusedEntry = nil
+            selectedEntryID = nil
+            status = focus.statusMessage(found: false)
         }
     }
 
@@ -1348,12 +1561,12 @@ struct RegistriesView: View {
         run(RegistryCLIArguments.reject(entry), success: "Rejected \(entry.name).")
     }
 
-    private func toggleRequirement(for entry: RegistryEntry) {
-        guard ["skill", "mcp"].contains(entry.type) else { return }
-        let required = registryRequiredByType[entry.type] ?? false
+    private func toggleRequirement(type: String) {
+        guard RegistryCLIArguments.requirableTypes.contains(type) else { return }
+        let required = registryRequiredByType[type] ?? false
         run(
-            RegistryCLIArguments.setRequired(type: entry.type, required: !required),
-            success: "Registry is now \(required ? "optional" : "required") for \(entry.type) entries."
+            RegistryCLIArguments.setRequired(type: type, required: !required),
+            success: "Registry approval is now \(required ? "optional" : "required") for \(type) assets."
         )
     }
 
@@ -1386,9 +1599,17 @@ struct RegistriesView: View {
                 origin: "Registries",
                 refreshOnSuccess: true
             )
+            // The commands run with --json, so read the result into one line
+            // (panels/registries.registry_result_summary): what a sync
+            // fetched and promoted, whether a requirement is enforced, and
+            // the gateway restart outcome.
+            let summary = RegistryPresentation.resultSummary(result.output)
             if result.succeeded {
-                status = successMessage
+                status = summary.isEmpty ? successMessage : summary
                 appState.reloadConfig()
+            } else if !summary.isEmpty {
+                // A failed fetch or entry scan is not a successful sync.
+                error = "Registry command failed (exit \(result.exitCode)): \(summary)"
             } else {
                 let detail = String(result.output.suffix(400)).trimmingCharacters(in: .whitespacesAndNewlines)
                 error = detail.isEmpty
@@ -1400,14 +1621,39 @@ struct RegistriesView: View {
         }
     }
 
-    private var selectedEntrySupportsRequirement: Bool {
-        guard let entry = selectedEntry else { return false }
-        return ["skill", "mcp"].contains(entry.type)
+    private var selectedEntryActionable: Bool {
+        selectedEntry.map(RegistryCLIArguments.isActionable) ?? false
+    }
+
+    /// The asset type the requirement toggle applies to: the selected
+    /// entry's type, else the selected source's content type; skill and MCP
+    /// only ("both" names no single type).
+    private var requirementAssetType: String? {
+        let type = selectedEntry?.type ?? selectedSource?.content ?? ""
+        return RegistryCLIArguments.requirableTypes.contains(type) ? type : nil
     }
 
     private var requirementActionLabel: String {
-        guard let entry = selectedEntry, selectedEntrySupportsRequirement else { return "Require Registry" }
-        return registryRequiredByType[entry.type] == true ? "Make Registry Optional" : "Require Registry"
+        guard let type = requirementAssetType else { return "Require Registry" }
+        return registryRequiredByType[type] == true ? "Make Registry Optional" : "Require Registry"
+    }
+
+    private var requirementDialogTitle: String {
+        guard let type = requirementPendingType else { return "" }
+        return registryRequiredByType[type] == true
+            ? "Make registry approval optional for \(type) assets?"
+            : "Require registry approval for \(type) assets?"
+    }
+
+    private var requirementDialogMessage: String {
+        guard let type = requirementPendingType else { return "" }
+        return RegistryPresentation.requireConsequence(
+            assetType: type,
+            currentlyRequired: registryRequiredByType[type] ?? false,
+            policyEnabled: assetPolicyState.enabled,
+            policyMode: assetPolicyState.mode,
+            connectorCount: appState.activeConnectorNames.count
+        )
     }
 
     private func relativeTimestamp(_ raw: String) -> String {

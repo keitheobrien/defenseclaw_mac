@@ -25,6 +25,7 @@ struct ConnectorOnboardingTests {
         validatesInitializationCompletionBeforeGatewayStart()
         parsesInstalledConnectorsInSupportedOrder()
         excludesProxyConnectorsFromDiscoveryAndInitialization()
+        explicitFirstRunChoiceMayNameAProxy()
         usesObserveAllWhenEverythingIsRegistered()
         scopesActionToExplicitConnectors()
         fallsBackToLegacySingleConnectorOnlyWhenDiscoveryIsEmpty()
@@ -110,7 +111,31 @@ struct ConnectorOnboardingTests {
         )
         expect(plan.count == 1, "proxy-only discovery uses one safe fallback command")
         let index = plan[0].firstIndex(of: "--connector")
-        expect(index.map { plan[0][$0 + 1] } == "codex", "proxy fallback maps to a hook connector")
+        expect(index.map { plan[0][$0 + 1] } == "codex", "a detected proxy is not registered: the chosen connector is")
+        expect(!plan[0].contains("--observe-all"), "proxy-only discovery never uses --observe-all")
+    }
+
+    /// tui/panels/first_run.py: the Connector row offers the proxy-backed
+    /// connectors too, and `init --connector` takes them.
+    private static func explicitFirstRunChoiceMayNameAProxy() {
+        expect(ConnectorOnboarding.firstRunConnectorChoices == ["codex", "claudecode", "zeptoclaw", "openclaw", "hermes", "cursor", "devin",
+                                                                 "copilot", "antigravity", "opencode", "amp", "kiro"],
+               "the first-run choices are first_run.py CONNECTOR_CHOICES, in its order")
+        func plan(_ fallback: String, profile: String = "observe") -> [[String]] {
+            ConnectorOnboarding.initializationPlan(
+                detectedConnectors: [], registeredConnectors: [], fallbackConnector: fallback, actionConnectors: [],
+                profile: profile, scannerMode: "both", llmJudge: false, failMode: "policy", humanApproval: false,
+                hiltSeverity: "HIGH", startGateway: false, verify: true
+            )
+        }
+        expect(plan("openclaw") == [["init", "--non-interactive", "--yes", "--json-summary", "--connector", "openclaw", "--profile", "observe",
+                                     "--scanner-mode", "both", "--no-judge", "--no-start-gateway", "--verify"]],
+               "an explicit OpenClaw choice is passed to init, as the TUI first-run panel does")
+        expect(plan("zeptoclaw", profile: "action")[0].prefix(8) == ["init", "--non-interactive", "--yes", "--json-summary", "--connector", "zeptoclaw", "--profile", "action"],
+               "ZeptoClaw too")
+        expect(plan("Claude-Code")[0][5] == "claudecode", "aliases are folded")
+        expect(plan("openclaw; rm -rf /")[0][5] == "codex" && plan("")[0][5] == "codex", "a name outside the list never reaches argv")
+        expect(plan("openclaw").count == 1, "one init command, no follow-ups")
     }
 
     private static func usesObserveAllWhenEverythingIsRegistered() {

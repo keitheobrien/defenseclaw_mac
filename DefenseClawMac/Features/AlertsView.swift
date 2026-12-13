@@ -14,44 +14,102 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Alerts panel (spec §9.2): unified findings with severity chips, multi-select,
-// acknowledge (POST /enforce/allow) with consequence confirmation, export.
+// Alerts panel (spec §9.2): unified findings with scope chips, multi-select,
+// and the runtime's dispositions — acknowledge or dismiss exactly the chosen
+// alerts (`defenseclaw alerts acknowledge|dismiss --id …`), each behind a
+// confirmation that names them (tui/panels/alerts.py).
 
 import SwiftUI
 import Charts
 
+/// The scope chips of the TUI's Alerts panel (tui/panels/alerts.py::
+/// step_severity_scope): the default queue of actionable alerts, every
+/// severity, or one severity.
+enum AlertScope: String, CaseIterable, Identifiable {
+    case actionable, all, critical, high, medium, low
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .actionable: "Actionable"
+        case .all: "All"
+        case .critical: "Critical"
+        case .high: "High"
+        case .medium: "Medium"
+        case .low: "Low"
+        }
+    }
+
+    var severity: Severity? {
+        switch self {
+        case .actionable, .all: nil
+        case .critical: .critical
+        case .high: .high
+        case .medium: .medium
+        case .low: .low
+        }
+    }
+}
+
 struct AlertsView: View {
     private static let alertSeverities: [Severity] = [.critical, .high, .medium, .low]
 
+    /// A disposition waiting for its confirmation, with the rows it was
+    /// offered for (the list may refresh while the dialog is open).
+    private struct PendingDisposition: Identifiable {
+        enum Kind { case acknowledge, dismissSelected, dismissFiltered, dismissAll }
+        let id = UUID()
+        var kind: Kind
+        var rows: [AlertRow]
+    }
+
     @Environment(AppState.self) private var appState
     @State private var search = ""
-    @State private var severityFilter: Severity? = nil
+    @State private var scope: AlertScope = .actionable
     @State private var kindFilter: String = "all"
     @State private var selection = Set<String>()
-    @State private var confirmAck = false
+    @State private var pending: PendingDisposition?
     @SceneStorage("alerts.columnCustomization") private var columnCustomization: TableColumnCustomization<AlertRow>
     @State private var findingDetails: [ScanFindingEvent] = []
     @State private var findingHistory: [AuditEvent] = []
     @State private var hydratedAuditEvent: AuditEvent?
 
-    private var connectorScopedAlerts: [AlertRow] {
-        appState.unackedAlerts.filter { appState.connectorFilterAllows($0.connectorName) }
+    /// tui/panels/alerts.py::_store_alert_reader: the default view and the
+    /// Critical / High chips read the newest actionable alerts on their own
+    /// (they can all be older than the newest 500 of every severity); a
+    /// search and the All, Medium and Low chips read the newest of every
+    /// severity.
+    private var readsActionableList: Bool {
+        search.isEmpty && (scope == .actionable || scope == .critical || scope == .high)
     }
 
-    private var rows: [AlertRow] {
+    private var connectorScopedAlerts: [AlertRow] {
+        let loaded = readsActionableList
+            ? appState.unackedAlerts + appState.actionableLaneAlerts
+            : appState.unackedAlerts
+        return loaded.filter { appState.connectorFilterAllows($0.connectorName) }
+    }
+
+    /// Rows in the connector and search context, before the scope chip — the
+    /// basis of the summary counts (tui/panels/alerts.py::_scope_metrics).
+    private var contextRows: [AlertRow] {
         connectorScopedAlerts.filter { row in
-            if let severityFilter, row.severity != severityFilter { return false }
             if kindFilter == "blocks" {
                 guard isBlock(row) else { return false }
             } else if kindFilter != "all", row.kind != kindFilter {
                 return false
             }
-            if !search.isEmpty {
-                // kind included so "egress"/"scan" find their rows — the TUI's
-                // synthetic events carry the kind in the action field.
-                let hay = "\(row.kind) \(row.action) \(row.target) \(row.details)".lowercased()
-                if !hay.contains(search.lowercased()) { return false }
-            }
+            return search.isEmpty || row.matchesSearch(search)
+        }
+    }
+
+    private var rows: [AlertRow] {
+        contextRows.filter { row in
+            if let severity = scope.severity { return row.severity == severity }
+            // A search looks through every severity, as typing `/` does in
+            // the TUI (set_filter turns show_all_severities on).
+            if scope == .actionable, search.isEmpty { return row.isActionable }
             return true
         }
     }
@@ -73,6 +131,17 @@ struct AlertsView: View {
         return .audit(hydratedAuditEvent)
     }
 
+    /// True when a disposition of these rows reaches the runtime (they carry
+    /// an alert ID) and therefore needs a writable installation.
+    private func touchesRuntime(_ rows: [AlertRow]) -> Bool {
+        rows.contains { $0.alertID != nil }
+    }
+
+    private func dispositionBlocked(_ rows: [AlertRow]) -> Bool {
+        rows.isEmpty || appState.ackInProgress
+            || (touchesRuntime(rows) && !appState.installationMutationsAllowed)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -80,27 +149,42 @@ struct AlertsView: View {
             if let error = appState.alertLoadError {
                 Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Cisco.orange).padding(8)
             }
+            if let error = appState.ackError {
+                // A failed acknowledge or dismiss is shown where it was asked
+                // for; the full output is in Activity.
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(error, systemImage: "xmark.octagon")
+                        .font(.caption)
+                        .foregroundStyle(Cisco.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Show in Activity") { appState.selectedPanel = .activity }
+                        .controlSize(.small)
+                    Button("Dismiss") { appState.ackError = nil }
+                        .controlSize(.small)
+                }
+                .padding(8)
+            }
             if rows.isEmpty {
                 DCEmptyState(
                     title: appState.alertLoadError == nil ? "No alerts" : "Alerts unavailable",
-                    message: appState.alertLoadError != nil ? "The runtime could not provide a current alert snapshot." : appState.unackedAlerts.isEmpty
-                        ? "No unacknowledged security findings. New blocks, scan findings, and egress bypasses appear here live."
-                            + (detectionOnlyLine.isEmpty ? "" : " \(detectionOnlyLine).")
-                        : "No alerts match the current filters.",
+                    message: emptyMessage,
                     systemImage: "checkmark.shield"
                 )
                 .frame(maxHeight: .infinity)
             } else {
                 // Columns can be shown, hidden and reordered from the header's
                 // context menu. Details keeps a real minimum so it stays
-                // readable beside the detail pane; Run starts hidden because
-                // the pane and Copy carry it.
+                // readable beside the detail pane; Connector and Run start
+                // hidden because the pane and Copy carry them.
                 Table(rows, selection: $selection, columnCustomization: $columnCustomization) {
                     TableColumn("Time") { row in
-                        Text(row.timestamp, format: .dateTime.hour().minute().second())
+                        // Month and day too: the queue spans days.
+                        Text(row.timestamp, format: .dateTime.month(.abbreviated).day().hour().minute().second())
                             .font(.dcCell.monospacedDigit())
                     }
-                    .width(86)
+                    .width(128)
                     .customizationID("time")
                     .disabledCustomizationBehavior(.visibility)
                     TableColumn("Severity") { row in SeverityBadge(severity: row.severity) }
@@ -113,15 +197,24 @@ struct AlertsView: View {
                     .width(64)
                     .customizationID("kind")
                     TableColumn("Action") { row in Text(row.action).font(.dcCell).lineLimit(1) }
-                        .width(min: 90, ideal: 170, max: 260)
+                        .width(min: 90, ideal: 150, max: 260)
                         .customizationID("action")
+                    TableColumn("Connector") { row in
+                        Text(row.connectorName.isEmpty ? "—" : row.connectorName)
+                            .font(.dcCell).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .width(90)
+                    .customizationID("connector")
+                    .defaultVisibility(.hidden)
                     TableColumn("Target") { row in
                         Text(row.target).font(.dcCell).lineLimit(1)
                     }
-                    .width(min: 70, ideal: 140, max: 320)
+                    .width(min: 70, ideal: 150, max: 320)
                     .customizationID("target")
                     TableColumn("Details") { row in
-                        Text(row.details).font(.dcCell).foregroundStyle(.secondary).lineLimit(1)
+                        // The rule and decision of a finding, not its raw
+                        // "scanner=…" record (_alert_details_label).
+                        Text(row.displayDetails).font(.dcCell).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .width(min: 180, ideal: 360)
                     .customizationID("details")
@@ -133,17 +226,23 @@ struct AlertsView: View {
                     .defaultVisibility(.hidden)
                 }
                 .contextMenu(forSelectionType: String.self) { ids in
+                    let chosen = rows.filter { ids.contains($0.id) }
                     Button("Copy Details") {
-                        let texts = rows.filter { ids.contains($0.id) }
-                            .map { "\($0.timestamp) [\($0.severity.rawValue)] \($0.action) \($0.target) — \($0.details)" }
-                        copyToPasteboard(texts.joined(separator: "\n"))
+                        copyToPasteboard(chosen.map(summaryLine).joined(separator: "\n"))
                     }
+                    Divider()
                     Button("Acknowledge Selection…") {
                         selection = ids
-                        confirmAck = true
+                        pending = .init(kind: .acknowledge, rows: chosen)
                     }
+                    .disabled(dispositionBlocked(chosen))
+                    Button("Dismiss Selection…") {
+                        selection = ids
+                        pending = .init(kind: .dismissSelected, rows: chosen)
+                    }
+                    .disabled(dispositionBlocked(chosen) || !touchesRuntime(chosen))
                     Button("Hide Until Relaunch") {
-                        appState.dismiss(rows.filter { ids.contains($0.id) })
+                        appState.dismiss(chosen)
                     }
                 }
             }
@@ -158,23 +257,35 @@ struct AlertsView: View {
                 }
             }
         }
-        .searchable(text: $search, placement: .toolbar, prompt: "Search action, target, details")
+        .searchable(text: $search, placement: .toolbar, prompt: "Search action, target, rule, details — or connector:name")
         .toolbar {
             ToolbarItemGroup {
                 Button {
-                    confirmAck = true
+                    pending = .init(kind: .acknowledge, rows: selectedRows)
                 } label: {
                     Label("Acknowledge Selection", systemImage: "checkmark.circle")
                 }
-                .disabled(
-                    selectedRows.isEmpty
-                        || appState.ackInProgress
-                        || (!selectedAuditSeverities.isEmpty
-                            && !appState.installationMutationsAllowed)
-                )
+                .disabled(dispositionBlocked(selectedRows))
                 .dcQuickHelp("Acknowledge selected alerts")
+                Menu {
+                    Button("Dismiss Selected…") {
+                        pending = .init(kind: .dismissSelected, rows: selectedRows)
+                    }
+                    .disabled(dispositionBlocked(selectedRows) || !touchesRuntime(selectedRows))
+                    Button("Dismiss Filtered (\(rows.count))…") {
+                        pending = .init(kind: .dismissFiltered, rows: rows)
+                    }
+                    .disabled(dispositionBlocked(rows) || !touchesRuntime(rows))
+                    Button("Dismiss All Loaded (\(appState.unackedAlerts.count))…") {
+                        pending = .init(kind: .dismissAll, rows: appState.unackedAlerts)
+                    }
+                    .disabled(dispositionBlocked(appState.unackedAlerts) || !touchesRuntime(appState.unackedAlerts))
+                } label: {
+                    Label("Dismiss", systemImage: "xmark.bin")
+                }
+                .dcQuickHelp("Dismiss alerts from the active list")
                 Button {
-                    Task { await appState.refreshAlerts() }
+                    Task { await appState.refreshAlerts(force: true) }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -183,33 +294,51 @@ struct AlertsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in
             Task {
-                await appState.refreshAlerts()
+                await appState.refreshAlerts(force: true)
                 loadSelectedDetail()
             }
         }
         .task { applyPendingPanelRequest() }
         .onChange(of: appState.alertPanelRequest) { _, _ in applyPendingPanelRequest() }
         .onChange(of: selection) { _, _ in loadSelectedDetail() }
-        // Audit rows clear the whole severity class via the CLI (stronger confirm
-        // than the TUI, spec §15.5); scan/egress rows live in gateway.jsonl and
-        // fall through to a local hide (same as Dismiss).
+        // Each disposition is confirmed with what it does and which alerts it
+        // touches (tui/panels/alerts.py::_marked_consequence); the command
+        // then runs through Activity with its exact argv.
         .confirmationDialog(
-            acknowledgmentTitle,
-            isPresented: $confirmAck, titleVisibility: .visible
-        ) {
-            Button(acknowledgmentButtonTitle, role: selectedAuditSeverities.isEmpty ? nil : .destructive) {
+            pending.map(confirmationTitle) ?? "",
+            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+            titleVisibility: .visible,
+            presenting: pending
+        ) { request in
+            Button(confirmationButtonTitle(request), role: confirmationIsDestructive(request) ? .destructive : nil) {
+                let target = request
+                pending = nil
                 Task {
-                    await appState.acknowledge(selectedRows)
+                    switch target.kind {
+                    case .acknowledge: await appState.acknowledge(target.rows)
+                    case .dismissSelected, .dismissFiltered, .dismissAll: await appState.dismissViaRuntime(target.rows)
+                    }
                     selection = []
                 }
             }
-            .disabled(
-                !selectedAuditSeverities.isEmpty
-                    && !appState.installationMutationsAllowed
-            )
-        } message: {
-            Text(acknowledgmentMessage)
+            .disabled(dispositionBlocked(request.rows))
+            Button("Cancel", role: .cancel) { pending = nil }
+        } message: { request in
+            Text(confirmationMessage(request))
         }
+    }
+
+    private var emptyMessage: String {
+        if appState.alertLoadError != nil { return "The runtime could not provide a current alert snapshot." }
+        if appState.unackedAlerts.isEmpty {
+            return "No unacknowledged security findings. New blocks, scan findings, and egress bypasses appear here live."
+                + (detectionOnlyLine.isEmpty ? "" : " \(detectionOnlyLine).")
+        }
+        // tui/panels/alerts.py::empty_state.
+        if scope == .actionable, search.isEmpty, kindFilter == "all", !contextRows.isEmpty {
+            return "No actionable alerts. Choose All to show every severity."
+        }
+        return "No alerts match the current filters."
     }
 
     private func alertInspector(_ row: AlertRow) -> some View {
@@ -224,23 +353,21 @@ struct AlertsView: View {
                 // Actions live with the details, as in Audit.
                 HStack {
                     Button {
-                        confirmAck = true
+                        pending = .init(kind: .acknowledge, rows: [row])
                     } label: { Label("Acknowledge…", systemImage: "checkmark.circle") }
-                    .disabled(
-                        appState.ackInProgress
-                            || (!selectedAuditSeverities.isEmpty && !appState.installationMutationsAllowed)
-                    )
+                    .disabled(dispositionBlocked([row]))
+                    if row.alertID != nil {
+                        Button {
+                            pending = .init(kind: .dismissSelected, rows: [row])
+                        } label: { Label("Dismiss…", systemImage: "xmark.bin") }
+                        .disabled(dispositionBlocked([row]))
+                    }
                     Button {
-                        copyToPasteboard("\(row.timestamp) [\(row.severity.rawValue)] \(row.action) \(row.target) — \(row.details)")
+                        copyToPasteboard(copyDetailText(row))
                     } label: { Label("Copy", systemImage: "doc.on.doc") }
                 }
                 .controlSize(.small)
-                KeyValueGrid(pairs: [
-                    ("Target", row.target),
-                    ("Time", row.timestamp.formatted()),
-                    ("Connector", row.connectorName),
-                    ("Run ID", row.runID),
-                ].filter { !$0.1.isEmpty })
+                KeyValueGrid(pairs: identityPairs(row))
 
                 if case .audit(let event) = row, !event.runtimeFacts.isEmpty {
                     KeyValueGrid(pairs: event.runtimeFacts.map { ($0.label, $0.value) })
@@ -321,6 +448,63 @@ struct AlertsView: View {
         }
     }
 
+    /// Target, time, connector and the ids that correlate the alert with
+    /// Audit and Logs (tui/panels/alerts.py::detail_pairs).
+    private func identityPairs(_ row: AlertRow) -> [(String, String)] {
+        var pairs: [(String, String)] = [
+            ("Target", row.target),
+            ("Time", row.timestamp.formatted(date: .abbreviated, time: .standard)),
+            ("Connector", row.connectorName),
+            ("Run ID", row.runID),
+        ]
+        if case .audit(let event) = row {
+            pairs.append(("Trace ID", event.traceID))
+            pairs.append(("Request ID", event.requestID))
+            // The Session fact already names it for a runtime alert.
+            if event.fact("Session").isEmpty { pairs.append(("Session ID", event.sessionID)) }
+            pairs.append(("Alert ID", event.id))
+        }
+        return pairs.filter { !$0.1.isEmpty }
+    }
+
+    /// tui/panels/alerts.py::_alert_summary_line — one line that identifies
+    /// an alert in a confirmation or on the clipboard: time, severity,
+    /// connector, target, and what it found.
+    private func summaryLine(_ row: AlertRow) -> String {
+        var parts = [
+            row.timestamp.formatted(.dateTime.month(.abbreviated).day().hour().minute()),
+            row.severity.rawValue,
+        ]
+        if !row.connectorName.isEmpty, !row.target.lowercased().hasPrefix(row.connectorName.lowercased()) {
+            parts.append(row.connectorName)
+        }
+        if !row.target.isEmpty { parts.append(row.target) }
+        let details = row.displayDetails
+        if !details.isEmpty { parts.append(String(details.prefix(120))) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// tui/panels/alerts.py::copy_detail_text — the selected alert as
+    /// labelled lines.
+    private func copyDetailText(_ row: AlertRow) -> String {
+        var lines = [
+            "Severity: \(row.severity.rawValue)",
+            "Action: \(row.action)",
+            "Target: \(row.target)",
+            "Timestamp: \(DCDates.iso.string(from: row.timestamp))",
+        ]
+        if case .audit(let event) = row {
+            lines.append(contentsOf: event.runtimeFacts.map { "\($0.label): \($0.value)" })
+        }
+        let summary = row.displayDetails
+        if !summary.isEmpty, summary != row.details { lines.append("Summary: \(summary)") }
+        if !row.details.isEmpty { lines.append("Details: \(row.details)") }
+        for (label, value) in identityPairs(row) where ["Connector", "Run ID", "Trace ID", "Request ID", "Session ID", "Alert ID"].contains(label) {
+            lines.append("\(label): \(value)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private func loadSelectedDetail() {
         guard let row = selectedRow else {
             hydratedAuditEvent = nil
@@ -336,18 +520,37 @@ struct AlertsView: View {
             var selectedAuditID: String?
             if case .audit(let event) = row {
                 selectedAuditID = event.id
-                if event.eventType != "runtime-alert", let fullEvent = await appState.audit.event(id: event.id) {
-                    detailRow = .audit(fullEvent)
+                if let stored = await appState.audit.event(id: event.id) {
+                    if event.eventType == "runtime-alert" {
+                        // The runtime's projection names the rule, decision
+                        // and agent; the audit row adds the ids that tie the
+                        // alert to its run, trace and request.
+                        var merged = event
+                        merged.runID = stored.runID
+                        merged.traceID = stored.traceID
+                        merged.requestID = stored.requestID
+                        if merged.sessionID.isEmpty { merged.sessionID = stored.sessionID }
+                        detailRow = .audit(merged)
+                    } else {
+                        detailRow = .audit(stored)
+                    }
                 }
                 guard installationGeneration == appState.installationGeneration else { return }
             }
+            // A 1.x run id is the whole gateway session, so findings are
+            // looked up by the alert's target there; an older runtime's run
+            // id names one scan.
+            var findingsRunID: String?
+            if case .audit(let event) = detailRow, event.eventType != "runtime-alert" {
+                findingsRunID = event.runID.nonEmpty
+            }
             let details = await appState.audit.scanFindings(
-                runID: detailRow.runID.nonEmpty,
-                target: detailRow.target.nonEmpty,
+                runID: findingsRunID,
+                target: historyTarget(detailRow).nonEmpty,
                 limit: 20
             )
             guard installationGeneration == appState.installationGeneration else { return }
-            let history = await appState.audit.relatedEvents(target: detailRow.target, limit: 10)
+            let history = await appState.audit.relatedEvents(target: historyTarget(detailRow), limit: 10)
                 .filter { $0.id != selectedAuditID }
             guard installationGeneration == appState.installationGeneration,
                   selectedRow?.id == rowID else { return }
@@ -359,16 +562,28 @@ struct AlertsView: View {
         }
     }
 
+    /// The target as the audit trail stores it: a Cowork alert shows
+    /// `cowork:PreToolUse` while its rows are filed under claudecode.
+    private func historyTarget(_ row: AlertRow) -> String {
+        if case .audit(let event) = row, !event.storedTarget.isEmpty { return event.storedTarget }
+        return row.target
+    }
+
     @ViewBuilder
     private var header: some View {
         @Bindable var state = appState
+        let context = contextRows
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 ForEach(Self.alertSeverities, id: \.self) { sev in
-                    let count = connectorScopedAlerts.filter { $0.severity == sev }.count
+                    let count = context.filter { $0.severity == sev }.count
                     StatCard(title: sev.rawValue, value: "\(count)", tint: Cisco.severityTextColor(sev))
                 }
             }
+            // tui/panels/alerts.py::summary_text: the counts for the scope.
+            Text(summaryLine(context: context))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             if !detectionOnlyLine.isEmpty {
                 // tui/panels/alerts.py: rules that matched calls which then
                 // ran are not alerts, and the panel says there were some.
@@ -379,10 +594,9 @@ struct AlertsView: View {
             ConnectorFilterChip(names: appState.activeConnectorNames, selection: $state.connectorFilter)
             HStack {
                 FilterChipRow(
-                    "Severity",
-                    options: [("All", Optional<Severity>.none)] +
-                        Self.alertSeverities.map { ($0.rawValue, Optional($0)) },
-                    selection: $severityFilter
+                    "Scope",
+                    options: AlertScope.allCases.map { ($0.title, $0) },
+                    selection: $scope
                 )
                 Spacer()
                 Picker("Kind", selection: $kindFilter) {
@@ -397,6 +611,16 @@ struct AlertsView: View {
             }
         }
         .padding(12)
+    }
+
+    private func summaryLine(context: [AlertRow]) -> String {
+        var parts = [
+            "Actionable \(context.filter(\.isActionable).count)",
+            "In scope \(context.count)",
+            "Shown \(rows.count)",
+        ]
+        if !selection.isEmpty { parts.append("\(selectedRows.count) selected") }
+        return parts.joined(separator: " · ")
     }
 
     /// "N detection-only findings (24 h) not listed: …", or "".
@@ -417,51 +641,87 @@ struct AlertsView: View {
             || hay.contains("deny") || hay.contains("quarantine")
     }
 
-    private var selectedAuditSeverities: [Severity] {
-        Array(Set(selectedRows.compactMap { row in
-            if case .audit = row { return row.severity }
-            return nil
-        })).sorted(by: >)
+    // MARK: Confirmation copy
+
+    private func runtimeRows(_ rows: [AlertRow]) -> [AlertRow] { rows.filter { $0.alertID != nil } }
+    private func localRows(_ rows: [AlertRow]) -> [AlertRow] { rows.filter { $0.alertID == nil } }
+
+    private func severityNames(_ rows: [AlertRow]) -> String {
+        Array(Set(runtimeRows(rows).map(\.severity))).sorted(by: >).map(\.rawValue).joined(separator: ", ")
     }
 
-    private var selectedLocalOnlyCount: Int {
-        selectedRows.filter { row in
-            if case .audit = row { return false }
-            return true
-        }.count
-    }
-
-    private var severityNames: String {
-        selectedAuditSeverities.map(\.rawValue).joined(separator: ", ")
-    }
-
-    private var acknowledgmentTitle: String {
-        if !selectedAuditSeverities.isEmpty {
-            return "Acknowledge all \(severityNames) audit findings?"
+    private func confirmationTitle(_ request: PendingDisposition) -> String {
+        let runtime = runtimeRows(request.rows).count
+        guard runtime > 0 else { return "Hide \(request.rows.count) finding(s) until relaunch?" }
+        let noun = runtime == 1 ? "alert" : "alerts"
+        guard appState.alertDispositionsAreExact else {
+            let verb = request.kind == .acknowledge ? "Acknowledge" : "Dismiss"
+            return "\(verb) all \(severityNames(request.rows)) audit findings?"
         }
-        return "Hide \(selectedLocalOnlyCount) finding(s) until relaunch?"
+        switch request.kind {
+        case .acknowledge: return "Acknowledge \(runtime) \(noun)?"
+        case .dismissSelected: return "Dismiss \(runtime) \(noun)?"
+        case .dismissFiltered: return "Dismiss the \(runtime) filtered \(noun)?"
+        case .dismissAll: return "Dismiss all \(runtime) loaded \(noun)?"
+        }
     }
 
-    private var acknowledgmentButtonTitle: String {
-        selectedAuditSeverities.isEmpty ? "Hide Until Relaunch" : "Acknowledge \(severityNames)"
+    private func confirmationButtonTitle(_ request: PendingDisposition) -> String {
+        let runtime = runtimeRows(request.rows).count
+        guard runtime > 0 else { return "Hide Until Relaunch" }
+        guard appState.alertDispositionsAreExact else {
+            return "\(request.kind == .acknowledge ? "Acknowledge" : "Dismiss") \(severityNames(request.rows))"
+        }
+        return request.kind == .acknowledge ? "Acknowledge \(runtime)" : "Dismiss \(runtime)"
     }
 
-    private var acknowledgmentMessage: String {
+    /// A stray click must not empty the alert list: the bulk dismissals and
+    /// a class-wide disposition on an older runtime are marked destructive.
+    private func confirmationIsDestructive(_ request: PendingDisposition) -> Bool {
+        guard !runtimeRows(request.rows).isEmpty else { return false }
+        if !appState.alertDispositionsAreExact { return true }
+        return request.kind == .dismissFiltered || request.kind == .dismissAll
+    }
+
+    private func confirmationMessage(_ request: PendingDisposition) -> String {
+        let runtime = runtimeRows(request.rows)
+        let local = localRows(request.rows).count
         var parts: [String] = []
-        if !selectedAuditSeverities.isEmpty {
-            parts.append("DefenseClaw acknowledges entire severity classes in the audit database, not only the selected rows.")
+        if !runtime.isEmpty {
+            if appState.alertDispositionsAreExact {
+                let count = runtime.count
+                switch request.kind {
+                case .acknowledge:
+                    parts.append("Marks \(count) alert\(count == 1 ? "" : "s") as handled and removes \(count == 1 ? "it" : "them") from the active list. The audit trail keeps the events.")
+                case .dismissSelected:
+                    parts.append("Removes \(count) alert\(count == 1 ? "" : "s") from the active list. The audit trail keeps the events.")
+                case .dismissFiltered, .dismissAll:
+                    parts.append("Removes \(count) alert\(count == 1 ? "" : "s") from the active list. There is no undo for this; the audit trail keeps the events.")
+                }
+                // Name the alerts, so the operator sees they are the ones
+                // just reviewed (five lines, then a count).
+                let shown = runtime.prefix(5).map { "• " + summaryLine($0) }
+                parts.append(shown.joined(separator: "\n"))
+                if count > shown.count { parts.append("… and \(count - shown.count) more") }
+                let command = request.kind == .acknowledge ? "acknowledge" : "dismiss"
+                parts.append("Runs: defenseclaw alerts \(command) --id … (\(count) ID\(count == 1 ? "" : "s")); the exact command is recorded in Activity.")
+            } else {
+                parts.append("This runtime selects alerts by severity, so the whole \(severityNames(request.rows)) class in the audit database is addressed, not only the selected rows.")
+            }
         }
-        if selectedLocalOnlyCount > 0 {
-            parts.append("\(selectedLocalOnlyCount) scan or egress finding(s) will be hidden locally and can reappear after the app relaunches.")
+        if local > 0 {
+            parts.append("\(local) scan or egress finding(s) will be hidden locally and can reappear after the app relaunches.")
         }
-        return parts.joined(separator: " ")
+        return parts.joined(separator: "\n\n")
     }
 
     private func applyPendingPanelRequest() {
         guard let request = appState.consumeAlertPanelRequest() else { return }
         selection = []
         search = ""
-        severityFilter = nil
+        // A deep link from Overview counts every severity, so it lands on
+        // every severity.
+        scope = .all
         switch request {
         case .all:
             kindFilter = "all"

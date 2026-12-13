@@ -63,6 +63,9 @@ struct WizardDefinition: Identifiable {
     var secretEnvironment: (([String: String]) -> [String: String])? = nil
     var validation: (([String: String]) -> String?)? = nil
     var liveDefaults: ((YAMLNode) -> [String: String])? = nil
+    var baselineCommandBuilder: ((_ values: [String: String], _ opened: [String: String]) -> [[String]])? = nil
+    var dependentDefaults: (drivers: [String], seed: (YAMLNode, [String: String]) -> [String: String])? = nil
+    var derivedValues: (([String: String]) -> [String: String])? = nil
     let fields: [WizardField]
 }
 
@@ -113,7 +116,7 @@ struct SetupDefinitionsParityTests {
         validatesDiscoveryCLIRanges()
         let currentConnectors = ["openclaw", "zeptoclaw", "codex", "claudecode", "hermes", "cursor", "devin", "copilot", "antigravity", "opencode", "amp", "kiro"]
         expect(TUIWizards.connectors == currentConnectors, "native setup choices match runtime 1.0.5")
-        expect(TUIWizards.all.first { $0.id == "connector" }!.commandBuilder!(["connector": "kiro"], false).first?.prefix(2) == ["setup", "kiro"], "Kiro setup builds native CLI arguments")
+        expect(TUIWizards.all.first { $0.id == "connector" }!.baselineCommandBuilder!(["connector": "kiro"], [:]).first?.prefix(2) == ["setup", "kiro"], "Kiro setup builds native CLI arguments")
         observabilityNeverEmitsAnUnsupportedConnectorOption()
         guardrailDefaultsNeverGuessTheWrongConnector()
         llmDefaultsPreserveTheSelectedProvider()
@@ -136,6 +139,7 @@ struct SetupDefinitionsParityTests {
         webhookValidationRequiresProviderCredentials()
         sandboxSetupMatchesCurrentMacWorkflow()
         acpSetupKeepsEnrollmentScoped()
+        runRuntime1013WizardTests()
         print("Setup definition parity tests passed")
     }
 
@@ -764,7 +768,11 @@ struct SetupDefinitionsParityTests {
         o11y["mode"] = "splunk-o11y"
         expect(!(splunk.commandBuilder?(o11y, false).flatMap { $0 } ?? []).contains("--skip-test"), "--skip-test is an enterprise-only option")
         let field = splunk.fields.first { $0.key == "skip-test" }
-        expect(field?.visibleWhen?.equals == ["enterprise"], "the probe toggle shows only for the enterprise pipeline")
+        expect(field?.visibleWhen?.equals == ["enterprise", "custom"], "the probe toggle shows only where the enterprise pipeline can be chosen")
+        var custom = skipping
+        custom["mode"] = "custom"
+        expect(!(splunk.commandBuilder?(custom, false).flatMap { $0 } ?? []).contains("--skip-test"),
+               "custom mode sends --skip-test only with the enterprise pipeline on")
     }
 
     private static func webhookBuilderCoversCurrentNotifierOptions() {
@@ -813,14 +821,14 @@ struct SetupDefinitionsParityTests {
         expect(TUIWizards.webhookValidation(pagerDuty) == nil, "valid PagerDuty notifier")
     }
 
-    private static func value(after flag: String, in arguments: [String]) -> String? {
+    static func value(after flag: String, in arguments: [String]) -> String? {
         guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else {
             return nil
         }
         return arguments[index + 1]
     }
 
-    private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         guard condition() else {
             FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8))
             Foundation.exit(1)

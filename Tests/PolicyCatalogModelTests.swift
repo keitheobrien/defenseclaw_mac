@@ -43,6 +43,36 @@ struct PolicyCatalogModelTests {
         precondition(action.allowed)
         action.arguments = ["guardrail", "mode", "action"]
         precondition(!action.allowed, "mutations cannot masquerade as validation")
+        // The bridge's optional header / headline decode, and are absent on
+        // a payload without them.
+        var withHeader = try JSONSerialization.jsonObject(with: Data(try payload(PolicyCatalogView.identifiers)
+            .split(separator: "\n").last!.dropFirst("DCPOLICY:".count).utf8)) as! [String: Any]
+        precondition(snapshot.header == nil && snapshot.view("posture", scope: "global")?.headline == nil)
+        withHeader["header"] = "● default policy · default pack"
+        var views = withHeader["views"] as! [[String: Any]]
+        views[0]["headline"] = "New sandboxes use the open pack (sandbox.pack); change it in Setup."
+        withHeader["views"] = views
+        let described = try PolicyCatalogSnapshot.decode(
+            "DCPOLICY:" + String(decoding: try JSONSerialization.data(withJSONObject: withHeader), as: UTF8.self))
+        precondition(described.header == "● default policy · default pack")
+        precondition(described.views.contains { $0.headline?.contains("(sandbox.pack)") == true })
+
+        // screens/rule_pack_picker "Custom folder…": a template the app
+        // resolves to a validated use-pack command.
+        let template = PolicyCatalogAction(title: "guardrail use-pack {folder} for codex", group: "Rule pack",
+                                           arguments: ["guardrail", "use-pack", "{folder}", "--connector", "codex"],
+                                           consequence: "Use {name} ({folder}) for codex.", weaker: false, mutation: true,
+                                           customFolder: true, weakerNames: ["permissive"])
+        precondition(!template.allowed, "an unresolved template can never run")
+        guard let custom = template.resolvingCustomFolder("/packs/team//rules/") else { fatalError("folder resolves") }
+        precondition(custom.arguments == ["guardrail", "use-pack", "/packs/team/rules", "--connector", "codex"], "\(custom.arguments)")
+        precondition(custom.validationArguments == ["guardrail", "validate-pack", "/packs/team/rules", "--json"])
+        precondition(custom.allowed && !custom.weaker && custom.customFolder == nil)
+        precondition(custom.consequence == "Use rules (/packs/team/rules) for codex." && custom.title == "guardrail use-pack /packs/team/rules for codex")
+        precondition(template.resolvingCustomFolder("/packs/permissive")?.weaker == true, "a folder named like a looser preset is flagged")
+        precondition(template.resolvingCustomFolder("relative/pack") == nil && template.resolvingCustomFolder("/") == nil
+                     && template.resolvingCustomFolder("") == nil, "only an absolute folder is accepted")
+        precondition(action.resolvingCustomFolder("/packs/x") == nil, "only the template resolves")
         print("Policy catalog model tests passed")
     }
 }

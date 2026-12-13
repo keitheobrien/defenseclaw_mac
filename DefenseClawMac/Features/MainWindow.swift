@@ -48,6 +48,11 @@ struct MainWindow: View {
                 // Banners sit in the layout (not an overlay) so they push the
                 // panel down instead of covering what the person is reading.
                 .safeAreaInset(edge: .top, spacing: 0) { banners }
+                // Transient results of menu actions (the TUI's toasts) float
+                // over the corner and dismiss themselves.
+                .overlay(alignment: .bottomTrailing) {
+                    ToastOverlay(toasts: appState.toasts) { appState.dismissToast($0) }
+                }
         }
         // A real (writable) binding so the environment DismissAction works —
         // dismissal is remembered for this launch only, never faked as
@@ -170,6 +175,7 @@ struct MainWindow: View {
         }()
         let showUpdate = appState.availableUpdate != nil && !appState.updateBannerDismissed
         let showRuntime = appState.availableRuntimeUpdate != nil && !appState.runtimeBannerDismissed
+            && !appState.runtimeUpdateNoticeSuppressed
         if showToken || showUpdate || showRuntime || Self.previewBanners {
             VStack(spacing: 6) {
                 if showToken || Self.previewBanners { tokenBanner }

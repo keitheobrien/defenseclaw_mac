@@ -47,12 +47,15 @@ private final class StubGatewayURLProtocol: URLProtocol {
 struct ResourceBoundaryTests {
     static func main() async throws {
         try registryAcceptsLegitimateIndex()
+        try registryReadsErrorsAndRejections()
+        registryPresentationMatchesTheRuntimePanel()
         try registryRejectsOversizedDeepAndEntryHeavyIndexes()
         try registryEnforcesAggregateMaterializationLimit()
         try await eventReaderRejectsOversizedRecords()
         try await eventReaderEnforcesAggregateRetainedByteLimit()
         try await gatewayProjectsAppliedPolicy()
         try await gatewayDecodesV8Destinations()
+        try await gatewayDecodesConnectorActivity()
         try await gatewayAcceptsLegitimateResponse()
         try await gatewayRefusesUntrustedListenerAndProtectsToken()
         gatewayListenerOwnershipRules()
@@ -83,6 +86,90 @@ struct ResourceBoundaryTests {
         )
         expect(index.entries.count == 1, "normal registry entry is retained")
         expect(index.publisher == "Example {{publisher}}", "braces inside strings do not count as nesting")
+    }
+
+    /// services/registry_cache.py: `error` (runtime 1.0.13), the rejected
+    /// status of an older index, and the counts that follow from it.
+    private static func registryReadsErrorsAndRejections() throws {
+        let old = try JSONSerialization.data(withJSONObject: [
+            "blocked_count": 2,
+            "verdicts": [
+                ["type": "mcp", "name": "broken", "status": "error", "error": "connect timeout\n\tafter 30s \u{1b}[31mred\u{7}"],
+                ["type": "skill", "name": "refused", "status": "blocked", "rejected": true],
+                ["type": "skill", "name": "risky", "status": "blocked", "severity": "HIGH", "findings": 2],
+                ["type": "skill", "name": "waiting", "status": "pending"],
+                ["type": "skill", "name": "fine", "status": "clean", "severity": "INFO"],
+            ],
+        ])
+        let index = try RegistryStore.decodeIndex(data: old, sourceID: "corp", limits: testRegistryLimits())
+        expect(index.entries[0].error == #"connect timeout after 30s \x1b[31mred\x07"#,
+               "a scan error is collapsed and its control characters escaped: \(index.entries[0].error)")
+        expect(index.entries[1].status == "rejected" && index.entries[2].status == "blocked", "an older reject reads rejected")
+        expect(index.blockedCount == 1 && index.rejectedCount == 1 && index.errorCount == 1,
+               "an index without rejected_count is recounted: \(index.blockedCount)/\(index.rejectedCount)")
+        expect(index.entries.allSatisfy { $0.sourceID == "corp" } && index.entries[4].error.isEmpty, "rows without an error stay empty")
+        let current = try JSONSerialization.data(withJSONObject: [
+            "blocked_count": 7, "rejected_count": 1,
+            "verdicts": [["type": "skill", "name": "refused", "status": "rejected", "rejected": true]],
+        ])
+        let fresh = try RegistryStore.decodeIndex(data: current, sourceID: "corp", limits: testRegistryLimits())
+        expect(fresh.blockedCount == 7 && fresh.rejectedCount == 1, "a current index keeps its own blocked count")
+        expect(RegistryPresentation.severityLabel(index.entries[4]) == "CLEAN", "a clean entry without findings reads CLEAN, not INFO")
+        expect(RegistryPresentation.severityLabel(index.entries[3]) == "-" && RegistryPresentation.severityLabel(index.entries[2]) == "HIGH",
+               "severity label follows the runtime")
+        expect(RegistryPresentation.statusLabel("pending") == "pending (no scan verdict yet; sync the source to scan it)"
+                && RegistryPresentation.statusLabel("") == "-" && RegistryPresentation.statusLabel("clean") == "clean",
+               "a pending entry says what it waits on")
+    }
+
+    /// tui/panels/registries.py: confirmation text, the require state and the
+    /// one-line result of a `--json` run.
+    private static func registryPresentationMatchesTheRuntimePanel() {
+        expect(RegistryPresentation.approveConsequence(name: "ctx")
+                == "Approved entries are promoted even without a clean scan and stay approved across syncs; ctx is promoted into policy now.",
+               "approve names its effect")
+        expect(RegistryPresentation.requireConsequence(assetType: "skill", currentlyRequired: true, policyEnabled: true, policyMode: "action", connectorCount: 2)
+                == "Making registry approval optional for skill assets. Applies to every active connector (2).", "relaxing the requirement")
+        expect(RegistryPresentation.requireConsequence(assetType: "skill", currentlyRequired: false, policyEnabled: true, policyMode: "action", connectorCount: 1)
+                == "Requiring registry approval: any skill not approved in a registry will be refused.", "an enforcing requirement says what is refused")
+        expect(RegistryPresentation.requireConsequence(assetType: "mcp", currentlyRequired: false, policyEnabled: false, policyMode: "observe", connectorCount: 0)
+                == "Requiring registry approval for mcp assets. Asset policy is off: nothing is blocked yet, and an MCP server not in a registry is still added. "
+                + "Turn enforcement on with: defenseclaw registry require --type mcp --enabled --enforce", "an unenforced requirement says so")
+        expect(RegistryPresentation.requireConsequence(assetType: "skill", currentlyRequired: false, policyEnabled: true, policyMode: "observe", connectorCount: 3)
+                .contains("Applies to every active connector (3). Asset policy mode is observe: nothing is blocked yet, and a skill not in a registry is still added."),
+               "observe mode is named")
+
+        let raw: YAMLNode = .mapping(["asset_policy": .mapping([
+            "enabled": .scalar("true"), "mode": .scalar("action"),
+            "skill": .mapping(["registry_required": .scalar("true")]),
+            "connectors": .mapping(["claude-code": .mapping(["skill": .mapping(["registry_required": .scalar("false")])]),
+                                    "codex": .mapping(["mcp": .mapping(["registry_required": .scalar("true")])])]),
+        ])])
+        expect(RegistryPresentation.registryRequired(raw: raw, assetType: "skill", connectors: []), "no active connector falls back to the global value")
+        expect(RegistryPresentation.registryRequired(raw: raw, assetType: "skill", connectors: ["codex"]), "a connector without its own value follows the global one")
+        expect(!RegistryPresentation.registryRequired(raw: raw, assetType: "skill", connectors: ["codex", "claudecode"]),
+               "a mixed roster is not required, so the next toggle enables it everywhere")
+        expect(!RegistryPresentation.registryRequired(raw: raw, assetType: "mcp", connectors: ["codex", "claudecode"])
+                && RegistryPresentation.registryRequired(raw: raw, assetType: "mcp", connectors: ["codex"]), "a connector override can require on its own")
+        expect(RegistryPresentation.assetPolicyState(raw: raw) == (true, "action")
+                && RegistryPresentation.assetPolicyState(raw: .mapping([:])) == (false, "observe"), "asset policy state defaults to off and observe")
+
+        let sync = #"[{"source_id":"corp","fetched":3,"scanned":3,"promoted_skills":1,"promoted_mcps":2,"blocked":0,"errors":["ctx: scan failed","x"]}]"#
+        expect(RegistryPresentation.resultSummary("warning: slow\n" + sync + "\ndefenseclaw-gateway: restarting\n")
+                == "corp: fetched 3, scanned 3, promoted 1 skill, 2 MCPs, blocked 0 · 2 errors: ctx: scan failed · gateway restarted",
+               "sync summary: \(RegistryPresentation.resultSummary(sync))")
+        expect(RegistryPresentation.resultSummary("[]") == "nothing to sync", "an empty sync says so")
+        expect(RegistryPresentation.resultSummary(#"{"action":"approve","verdict":{"type":"mcp","name":"ctx","status":"pending"},"promoted_mcps":1}"#)
+                == "mcp:ctx approved · policy now has 1 MCP from this source · status pending until the next sync scans it", "approve summary")
+        expect(RegistryPresentation.resultSummary(#"{"action":"remove","source_id":"corp"}"# + "\ngateway restart failed: exit 1")
+                == "removed source corp · gateway restart failed; run: defenseclaw-gateway restart", "remove summary with a failed restart")
+        expect(RegistryPresentation.resultSummary(#"{"asset_type":"skill","registry_required":true,"enforcing":false,"asset_policy_enabled":false}"#)
+                == "registry approval now required for skill assets · not enforced: asset policy is off", "an unenforced requirement is reported as such")
+        expect(RegistryPresentation.resultSummary(#"{"asset_type":"skill","registry_required":true,"enforcing":false,"asset_policy_enabled":true,"asset_policy_mode":"observe"}"#)
+                == "registry approval now required for skill assets · not enforced: asset policy mode is observe", "observe mode is reported")
+        expect(RegistryPresentation.resultSummary(#"{"asset_type":"mcp","registry_required":false}"#) == "registry approval now optional for mcp assets", "optional summary")
+        expect(RegistryPresentation.resultSummary("Error: no such source") == "" && RegistryPresentation.resultSummary(#"{"unrelated":1}"#) == "",
+               "other output has no registry summary")
     }
 
     private static func registryRejectsOversizedDeepAndEntryHeavyIndexes() throws {
@@ -327,11 +414,43 @@ struct ResourceBoundaryTests {
         expect(!exporter.endpoint.contains("private-value") && exporter.endpoint.contains("collector.example"), "config endpoints are redacted")
         expect(snapshot.telemetryDetail.contains("local-observability (degraded)"), "service summary reflects live destination health")
         expect(snapshot.retentionState == "warning" && snapshot.retentionFailure == "cap_shortfall", "the retention controller state is read and normalized")
+        expect(snapshot.failingExportDestinations == ["local-observability"],
+               "an enabled export that is degraded is a failing export; the local SQLite store is not: \(snapshot.failingExportDestinations)")
 
         StubGatewayURLProtocol.body = Data(#"{"telemetry":{"details":{"retention_state":"<b>bogus</b>","destinations":[{"name":"old","enabled":true,"signals":"traces","preset":"legacy"}]}}}"#.utf8)
         let legacy = try await gatewayClient(maximumResponseBytes: 4096).health()
         expect(legacy.observabilityRows.first?.signals == "traces" && legacy.observabilityRows.first?.kind == "legacy", "legacy destination shape remains readable")
         expect(legacy.retentionState.isEmpty && legacy.retentionFailure.isEmpty, "an unknown controller state is not shown")
+    }
+
+    /// The connector fields of a runtime 1.0.13 /health: the live activity
+    /// instant, the raw counters behind the traffic test, and the Cowork
+    /// surface of the Claude Code connector.
+    private static func gatewayDecodesConnectorActivity() async throws {
+        StubGatewayURLProtocol.statusCode = 200
+        StubGatewayURLProtocol.headers = [:]
+        StubGatewayURLProtocol.body = Data(#"""
+        {"uptime_ms":625017,
+         "connector":{"name":"claudecode","state":"running","requests":0,"tool_inspections":3,"tool_blocks":0,
+                      "subprocess_blocks":0,"last_activity_at":"2026-12-12T21:23:24.343696Z"},
+         "connectors":[
+           {"name":"claudecode","state":"running","requests":961,"tool_inspections":322,"tool_blocks":2,"subprocess_blocks":1,
+            "errors":0,"last_activity_at":"2026-12-12T21:23:24.343696Z","since":"2026-12-12T16:13:00.143253-05:00",
+            "surfaces":{"cowork":{"requests":4,"last_activity_at":"2026-12-12T21:20:00Z"}}},
+           {"name":"codex","state":"running","requests":0,"tool_inspections":0}]}
+        """#.utf8)
+        let snapshot = try await gatewayClient(maximumResponseBytes: 8192).health()
+        let claude = snapshot.connectors[0]
+        expect(claude.requests == 961 && claude.calls == 961 && claude.blocks == 3 && claude.toolBlocks == 2
+               && claude.subprocessBlocks == 1 && claude.inspections == 322, "raw connector counters are kept")
+        expect(claude.liveLastActivity == DCDates.parse("2026-12-12T21:23:24.343696Z"), "last_activity_at is decoded")
+        expect(claude.coworkRequests == 4 && claude.coworkLastActivity != nil, "the Cowork surface is decoded")
+        expect(claude.sawTraffic && !snapshot.connectors[1].sawTraffic && snapshot.connectors[1].liveLastActivity == nil,
+               "a connector with no requests, inspections or blocks saw no traffic")
+        expect(snapshot.primaryConnector?.sawTraffic == true && snapshot.primaryConnector?.toolInspections == 3
+               && snapshot.primaryConnector?.lastActivityAt != nil,
+               "tool inspections count as traffic for the primary connector")
+        expect(snapshot.failingExportDestinations.isEmpty, "no destinations, no failing exports")
     }
 
     private static func gatewayAcceptsLegitimateResponse() async throws {
@@ -447,6 +566,39 @@ struct ResourceBoundaryTests {
         let off = AIRuntimePlane(plane: "host", name: "Host", available: true, running: false,
                                  reason: "not selected in ai_discovery.runtime.planes")
         expect(off.badge == "off", "unselected opt-in plane is off rather than failed")
+        // runtime_state.RuntimePanelModel.command_for(ENABLE): the host plane
+        // stays an explicit opt-in.
+        expect(AIRuntimeCommands.enable == ["agent", "discovery", "runtime", "enable", "--yes", "--no-enable-host-plane"],
+               "Enable Runtime never re-enables the host plane: \(AIRuntimeCommands.enable)")
+        // runtime_state.needs_enable.
+        var needs = AIRuntimeSnapshot()
+        expect(needs.needsEnable, "a disabled runtime needs enabling")
+        needs.enabled = true
+        needs.planes = [partial, AIRuntimePlane(plane: "c", name: "Host", available: true, running: false,
+                                                reason: "ai_discovery.runtime.enable_host_plane is false")]
+        expect(!needs.needsEnable, "an unselected host plane alone does not offer Enable")
+        needs.planes.append(AIRuntimePlane(plane: "b", name: "Egress", available: true, running: false,
+                                           reason: "not selected in ai_discovery.runtime.planes"))
+        expect(needs.needsEnable, "an unselected user-level plane offers Enable")
+        needs.planes[2].reason = "permission unavailable"
+        expect(!needs.needsEnable, "a selected plane that cannot run is not fixed by Enable")
+        // Plane D (runtime 1.0.13): cmd_agent._render_coverage wording.
+        let visible = AIRuntimeDecoding.snapshot(from: [
+            "enabled": true,
+            "runtime_visibility": ["observed": [["name": "claude"], ["name": "codex"]], "entered": [["name": "codex"]],
+                                   "partial": true, "lifecycle": ["sources": [:]]],
+        ])
+        expect(visible.runtimeVisibility?.summary == "runtime visibility: 2 observed, 1 newly observed, 0 left (partial coverage)",
+               "runtime visibility line: \(visible.runtimeVisibility?.summary ?? "nil")")
+        expect(AIRuntimeDecoding.snapshot(from: ["enabled": true, "runtime_visibility": ["observed": []]]).runtimeVisibility?.summary
+                == "runtime visibility: 0 observed, 0 newly observed, 0 left", "a complete empty observation has no partial note")
+        expect(AIRuntimeDecoding.snapshot(from: ["enabled": true]).runtimeVisibility == nil, "an older gateway reports no Plane D line")
+        let hostPlane = AIRuntimeDecoding.snapshot(from: ["enabled": true, "processes_observed": 4, "connections_observed": 2,
+                                                          "host_plane_observations": 12, "host_plane_gated": 340])
+        expect(hostPlane.coverageSummary == "4 processes, 2 connections, 12 kernel events from AI agents (340 from other processes ignored)",
+               "host-plane coverage: \(hostPlane.coverageSummary)")
+        expect(AIRuntimeDecoding.snapshot(from: ["enabled": true, "processes_observed": 4, "connections_observed": 2]).coverageSummary
+                == "4 processes, 2 connections", "no host-plane line without host-plane events")
         let hostile = AIRuntimeDecoding.snapshot(from: [
             "findings": [
                 ["finding_id": "same", "cmdline": #"worker --token "private value""#],

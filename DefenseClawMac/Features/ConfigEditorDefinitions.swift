@@ -38,11 +38,23 @@ struct ConfigEditorField: Identifiable, Hashable {
     var id: String { key.isEmpty ? "header-\(label)" : key }
     var interactive: Bool { kind != .header }
 
-    /// Secret-y fields get masked in the diff review (TUI is_secret_config_field).
+    /// Secret-y fields get masked in the diff review (setup_state
+    /// is_secret_config_field): a password row, or a key or label that names
+    /// a secret (_is_secret_name).
     var secret: Bool {
-        if kind == .password { return true }
-        let lower = key.lowercased()
-        return lower.contains("api_key") || lower.contains("token") || lower.contains("secret")
+        kind == .password || Self.namesSecret(key) || Self.namesSecret(label)
+    }
+
+    /// setup_state._is_secret_name.
+    static func namesSecret(_ name: String) -> Bool {
+        let lowered = name.trimmingCharacters(in: .whitespaces).lowercased()
+        return ["password", "secret", "token", "api_key", "apikey", "access_key", "private_key"]
+            .contains(where: lowered.contains)
+    }
+
+    /// setup_state.is_config_env_name_field: the row holds an env var NAME.
+    var namesEnvironmentVariable: Bool {
+        key.hasSuffix("_env") || key.contains(".api_key_env") || key.contains(".token_env") || label.contains(" Env")
     }
 }
 
@@ -65,6 +77,8 @@ struct ConfigDiffEntry: Identifiable {
     /// Another writer changed this key on disk while the draft was open, so
     /// saving replaces their value (GAP-0342).
     var diskChanged = false
+    /// A stored inline secret removed on purpose (saved as "").
+    var clearsSecret = false
     var id: String { key }
 }
 
@@ -72,15 +86,24 @@ struct ConfigDiffEntry: Identifiable {
 /// at start, so a save of only hot-reloaded keys offers plain "Save" and
 /// queues no restart (config_diff.py save_label).
 enum ConfigRestartPolicy {
+    /// config_writer.RESTART_KEYS at runtime 1.0.13, in its order (the test
+    /// script compares this list with the installed runtime's). Routing is
+    /// listed key by key: the rest of `routing.*` (context, min_confidence,
+    /// budgets…) applies on reload. The backend a sandbox runs on is read at
+    /// start (`sandbox.backend`, `sandbox.box`).
     static let restartKeys = [
         "data_dir", "observability.local.path", "observability.local.judge_bodies_path",
         "gateway", "guardrail.host", "guardrail.port", "guardrail.enabled", "guardrail.connector",
-        "guardrail.scanner_mode", "guardrail.retain_judge_bodies", "guardrail.hook_self_heal", "guardrail.protected_files",
-        "guardrail.hook_self_heal_debounce_ms", "claw", "agent", "routing", "plugin_dir",
+        "guardrail.scanner_mode", "guardrail.retain_judge_bodies", "guardrail.hook_self_heal",
+        "guardrail.hook_self_heal_debounce_ms", "guardrail.protected_files", "claw", "agent",
+        "routing.port", "routing.version", "routing.remote", "routing.algorithm", "routing.enabled",
+        "routing.classifier", "routing.models", "routing.signals", "routing.decisions", "plugin_dir",
         "deployment_mode", "enterprise.profile", "enterprise.network", "enterprise.openshell",
+        "enterprise.sandbox", "sandbox.backend", "sandbox.box", "enterprise.cowork_vm_sensor",
         "environment", "tenant_id", "workspace_id", "discovery_source",
         "fleet.mqtt_broker_url", "fleet.mqtt_require_tls", "fleet.ota_key_env", "fleet.emergency_key_env",
-        "fleet.device_key_env", "fleet.mqtt_user_env", "fleet.mqtt_pass_env", "fleet.enabled",
+        "fleet.device_key_env", "fleet.mqtt_user_env", "fleet.mqtt_pass_env", "fleet.auto_register",
+        "fleet.verdict_cache_size", "fleet.enabled",
     ]
 
     /// The paths in `changed` that need a gateway restart.
@@ -122,6 +145,146 @@ enum ConfigDraftRebase {
     }
 }
 
+// MARK: - Save (port of tui/app.py _save_setup_config)
+
+/// The config editor's save, run in the installed runtime's interpreter: the
+/// TUI's own path, so typed coercion, the comment-preserving writer, the
+/// config_version spelling of sandbox keys and the audit trail are the
+/// runtime's, not a copy of them. Changes travel as JSON on stdin — values
+/// never touch argv.
+enum ConfigEditorSave {
+    /// Sentinel-prefixed result line so CLIRunner's merged stdout/stderr
+    /// (Python warnings etc.) can't corrupt the JSON parse.
+    static let sentinel = "DCCONFIGSAVE:"
+    /// The reason recorded with the write (the TUI: "config saved in the TUI").
+    static let reason = "config saved in the Mac app"
+    /// What the script prints, and exits non-zero on, for a key the installed
+    /// runtime's Config does not model.
+    static let unmodelledPrefix = "not saved: runtime does not model "
+
+    /// 1. Refuse a key the runtime does not model (setup_state
+    ///    is_python_modeled, the rule the runtime's own editor locks rows by):
+    ///    `apply_config_field` would set it on the in-memory object and
+    ///    `Config.save()` would drop it, so a catalog/runtime mismatch — an
+    ///    `openshell.*` key handed to 1.0.12+, a `sandbox.*` key to 1.0.11 —
+    ///    would otherwise report "applied" and write nothing.
+    /// 2. `check_saveable()`: refuse while config.yaml on disk does not parse.
+    /// 3. Apply every change with `apply_config_field`, then
+    ///    `save(actor=…, reason=…)` (a runtime whose `save` takes neither
+    ///    gets a bare `save()`).
+    /// 4. Print the keys the gateway reads only at start
+    ///    (`WriteResult.restart_required`) for the restart banner.
+    /// 5. Record the `config-update` audit activity (config_audit
+    ///    record_config_save) with before/after masked by the runtime's
+    ///    `mask_config_value`; a stopped gateway only skips the audit event.
+    static let script = """
+    import inspect, json, sys
+    from defenseclaw import config as dc_config
+    from defenseclaw.tui.services import setup_state
+    changes = json.load(sys.stdin)
+    cfg = dc_config.load()
+    modeled = getattr(setup_state, "is_python_modeled", None)
+    if modeled is not None:
+        unmodelled = sorted(key for key in changes if not modeled(cfg, key))
+        if unmodelled:
+            print(\(String(reflecting: unmodelledPrefix)) + ", ".join(unmodelled))
+            sys.exit(3)
+    check = getattr(cfg, "check_saveable", None)
+    if callable(check):
+        try:
+            check()
+        except Exception as exc:
+            print(f"not saved: {exc}")
+            sys.exit(4)
+    entries = []
+    try:
+        from defenseclaw.tui.panels.setup import build_setup_sections
+        fields = {f.key: f for s in build_setup_sections(cfg) for f in s.fields if f.key}
+        for key, value in changes.items():
+            field = fields.get(key) or setup_state.ConfigField(label=key, key=key)
+            entries.append(setup_state.ConfigDiffEntry(
+                key=key,
+                before=setup_state.mask_config_value(field, field.original),
+                after=setup_state.mask_config_value(field, str(value)),
+                secret=setup_state.is_secret_config_field(field),
+            ))
+    except Exception:
+        entries = []
+    for key, value in changes.items():
+        setup_state.apply_config_field(cfg, key, str(value))
+    save_args = {}
+    try:
+        from defenseclaw.config_writer import ACTOR_PREFIX_TUI, current_actor
+        accepted = inspect.signature(cfg.save).parameters
+        if "actor" in accepted:
+            save_args["actor"] = current_actor(ACTOR_PREFIX_TUI)
+        if "reason" in accepted:
+            save_args["reason"] = \(String(reflecting: reason))
+    except Exception:
+        save_args = {}
+    result = cfg.save(**save_args)
+    restart = getattr(result, "restart_required", None)
+    recorded = None
+    if entries:
+        try:
+            from defenseclaw.tui.services.config_audit import record_config_save
+            recorded = bool(record_config_save(cfg, entries))
+        except Exception:
+            recorded = False
+    print(\(String(reflecting: sentinel)) + json.dumps({
+        "applied": len(changes),
+        "restart_required": None if restart is None else [str(key) for key in restart],
+        "audit_recorded": recorded,
+    }))
+    print(f"applied {len(changes)} change(s) to config.yaml")
+    """
+
+    struct Outcome: Equatable {
+        var applied: Int
+        /// config_writer WriteResult.restart_required: the saved keys the
+        /// gateway reads once at start. nil when the runtime did not report
+        /// them (the caller falls back to ConfigRestartPolicy).
+        var restartRequired: [String]?
+        /// Whether the config-update audit event reached the gateway; nil
+        /// when the runtime has no config audit.
+        var auditRecorded: Bool?
+    }
+
+    /// The script's result line, or nil when the save did not report one.
+    static func outcome(from output: String) -> Outcome? {
+        guard let line = output.split(whereSeparator: \.isNewline).last(where: { $0.hasPrefix(sentinel) }),
+              let data = String(line.dropFirst(sentinel.count)).data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let applied = object["applied"] as? Int
+        else { return nil }
+        return Outcome(
+            applied: applied,
+            restartRequired: object["restart_required"] as? [String],
+            auditRecorded: object["audit_recorded"] as? Bool
+        )
+    }
+
+    /// tui/app.py _save_setup_config: a restart is queued when the write
+    /// names keys the gateway reads at start, always on a Secure Client host,
+    /// and — when the runtime did not say — by the app's own copy of the list.
+    static func queuesRestart(outcome: Outcome?, secureClient: Bool, predicted: Bool) -> Bool {
+        if secureClient { return true }
+        guard let keys = outcome?.restartRequired else { return predicted }
+        return !keys.isEmpty
+    }
+
+    /// The refusal line of a failed save ("not saved: …"), for the status row.
+    static func refusal(from output: String) -> String? {
+        output.split(whereSeparator: \.isNewline).map(String.init).last { $0.hasPrefix("not saved: ") }
+    }
+
+    /// The stdin payload: the changed keys and their new values.
+    static func payload(_ changes: [String: String]) -> String? {
+        guard let json = try? JSONSerialization.data(withJSONObject: changes, options: [.sortedKeys]) else { return nil }
+        return String(data: json, encoding: .utf8)
+    }
+}
+
 // MARK: - Validation (port of setup_state.validate_config_field)
 
 enum ConfigFieldValidation {
@@ -153,38 +316,41 @@ enum ConfigFieldValidation {
         if field.kind == .choice, !field.options.isEmpty, !field.options.contains(value) {
             return Result(severity: "error", message: "choose one of: " + field.options.joined(separator: ", "))
         }
-        // setup_state._FLOAT_FIELD_KEYS (1.0.7): fractions, or fractional seconds.
-        if ["decision_model.timeout", "decision_model.allow_threshold", "decision_model.block_threshold"].contains(field.key), !value.isEmpty {
+        // setup_state._FLOAT_FIELD_KEYS: fractions, or fractional seconds.
+        if let upper = floatFieldUpperBounds[field.key], !value.isEmpty {
             guard let number = Double(value) else { return Result(severity: "error", message: "expected a number") }
-            let upper = field.key.hasSuffix("timeout") ? 30.0 : 1.0
             if !(0...upper).contains(number) {
-                return Result(severity: "error", message: "must be between 0 and \(upper == 1.0 ? "1" : "30")")
+                return Result(severity: "error", message: "must be between 0 and \(String(format: "%g", upper))")
             }
         }
         if field.key == "decision_model.base_url", !value.isEmpty, let problem = decisionModelURLProblem(value) {
             return Result(severity: "error", message: problem)
         }
+        // Sandbox keys have their own rules (setup_state._validate_openshell_field).
+        // A catalog from runtime 1.0.11 names them `openshell.*`, 1.0.12+
+        // `sandbox.*`: one rule set covers both.
+        if SandboxConfigKeys.isSandboxKey(field.key),
+           let sandboxResult = validateSandboxField(SandboxConfigKeys.canonical(field.key), value) {
+            return sandboxResult
+        }
         if field.kind == .int {
             guard let number = Int(value) else {
                 return Result(severity: "error", message: "expected an integer")
             }
-            let derivedPort = ["openshell.ingress_port", "openshell.egress_port"].contains(field.key)
-            if field.key.contains("port"), !(derivedPort ? 0...65535 : 1...65535).contains(number) {
-                return Result(severity: "error", message: derivedPort ? "port must be between 0 and 65535" : "port must be between 1 and 65535")
+            if field.key.contains("port"), !(1...65535).contains(number) {
+                return Result(severity: "error", message: "port must be between 1 and 65535")
             }
-            if (field.key.hasPrefix("openshell.") || ["timeout", "interval", "retries", "max_"].contains(where: field.key.contains)), number < 0 {
+            if ["timeout", "interval", "retries", "max_"].contains(where: field.key.contains), number < 0 {
                 return Result(severity: "error", message: "value must be zero or greater")
             }
         }
         // Env-var NAME fields must look like NAMES, not secret values.
-        if field.key.hasSuffix("_env"), !value.isEmpty {
-            let envName = value.range(of: "^[A-Z_][A-Z0-9_]*$", options: .regularExpression) != nil
-            if !envName {
-                if value.count > 20, value.rangeOfCharacter(from: .lowercaseLetters) != nil {
-                    return Result(severity: "warning", message: "this looks like a secret value, not an env var name")
-                }
-                return Result(severity: "error", message: "env var names must match A-Z, 0-9, and underscores")
+        // Env-var NAME fields must look like NAMES, not secret values.
+        if field.namesEnvironmentVariable, !value.isEmpty, !looksLikeEnvironmentName(value) {
+            if looksLikeSecretValue(value) {
+                return Result(severity: "warning", message: "this looks like a secret value, not an env var name")
             }
+            return Result(severity: "error", message: "env var names must match A-Z, 0-9, and underscores")
         }
         if ["url", "endpoint", "api_base", "base_url"].contains(where: field.key.contains), !value.isEmpty {
             guard let comps = URLComponents(string: value),
@@ -206,7 +372,137 @@ enum ConfigFieldValidation {
         if field.key.contains("tls_skip_verify"), value == "true" {
             return Result(severity: "warning", message: "TLS verification is disabled; dev-only")
         }
+        // A secret typed into a plain row is saved in config.yaml as text.
+        if field.secret, field.kind != .password, looksLikeSecretValue(value) {
+            return Result(severity: "warning", message: "secret-like value will be saved inline")
+        }
         return Result()
+    }
+
+    /// setup_state._FLOAT_FIELD_KEYS with each key's upper bound: 30 for a
+    /// timeout in seconds, 1 for a fraction. decision_model.block_risk_score
+    /// is a 0–2 score (config.py DecisionModelConfig.validate, and the
+    /// field's own hint): the runtime editor's blanket 0–1 rule would refuse
+    /// its documented default of 1.5, so the model's range is used here.
+    static let floatFieldUpperBounds: [String: Double] = [
+        "routing.min_confidence": 1,
+        "decision_model.timeout": 30,
+        "decision_model.allow_threshold": 1,
+        "decision_model.block_threshold": 1,
+        "decision_model.block_risk_score": 2,
+    ]
+
+    /// setup_state.looks_like_env_name.
+    static func looksLikeEnvironmentName(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespaces).range(of: "^[A-Z_][A-Z0-9_]*$", options: .regularExpression) != nil
+    }
+
+    /// setup_state.looks_like_secret_value: a known key or token shape
+    /// (llm_keys.looks_like_key_shape), a bearer or PEM value, a JWT-like
+    /// triple, or 32+ characters that are not an env var name.
+    static func looksLikeSecretValue(_ value: String) -> Bool {
+        let stripped = value.trimmingCharacters(in: .whitespaces)
+        guard !stripped.isEmpty else { return false }
+        let keyShape = "^(?:(?:sk-|ghp_|gho_|ghs_|xoxb-|xoxp-)|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{30}|eyJ[A-Za-z0-9_-]+\\.)"
+        if stripped.range(of: keyShape, options: .regularExpression) != nil
+            || stripped.lowercased().contains("bearer ") || stripped.contains("-----BEGIN ") {
+            return true
+        }
+        if stripped.filter({ $0 == "." }).count == 2, stripped.count > 40 { return true }
+        return stripped.count >= 32 && !looksLikeEnvironmentName(stripped)
+    }
+
+    // MARK: Sandbox keys (setup_state._validate_openshell_field)
+
+    /// setup_state._OPENSHELL_INT_KEYS, in the config_version 10 spelling.
+    static let sandboxIntKeys: Set<String> = [
+        "sandbox.ingress_port", "sandbox.openshell.egress_port", "sandbox.workdir.max_upload_mb",
+        "sandbox.workdir.git_depth", "sandbox.workdir.undo_ignored.max_mb",
+        "sandbox.egress.large_upload_mb", "sandbox.approvals.debounce_ms",
+    ]
+    static let sandboxPortListKeys: Set<String> = ["sandbox.egress.ports", "sandbox.mcp.host_ports"]
+    /// tui/services/sandbox_state.SANDBOX_HARNESS_SPECS: (connector name,
+    /// display name, command) of every harness the Go tree runs — the table
+    /// the Sandbox setup form shares (SandboxHarnessCatalog).
+    static var sandboxHarnessSpecs: [(name: String, label: String, command: String)] { SandboxHarnessCatalog.specs }
+
+    /// setup_state.split_csv: comma-separated, trimmed, empties dropped.
+    private static func splitCSV(_ value: String) -> [String] {
+        value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private static func matches(_ value: String, _ pattern: String) -> Bool {
+        value.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// sandbox_state.resolve_harness: the harness a name means (its name, its
+    /// command or its display name, in any case), or nil.
+    static func resolveSandboxHarness(_ name: String) -> String? {
+        let text = name.trimmingCharacters(in: .whitespaces).lowercased()
+        let canonical = ["claude-code": "claudecode", "claude_code": "claudecode"][text] ?? text
+        if sandboxHarnessSpecs.contains(where: { $0.name == canonical }) { return canonical }
+        return sandboxHarnessSpecs.first { spec in
+            let display = spec.label.lowercased()
+            return [spec.command, display, display.replacingOccurrences(of: " ", with: "")].contains(text)
+        }?.name
+    }
+
+    /// Validation of one sandbox key (named in its config_version 10
+    /// spelling), or nil to fall through to the general rules.
+    static func validateSandboxField(_ key: String, _ value: String) -> Result? {
+        if ["sandbox.ingress_port", "sandbox.openshell.egress_port"].contains(key) {
+            guard let port = Int(value.isEmpty ? "0" : value) else {
+                return Result(severity: "error", message: "expected a port number (0 derives it from gateway.api_port)")
+            }
+            return (0...65535).contains(port)
+                ? Result() : Result(severity: "error", message: "port must be 0 (derived) or between 1 and 65535")
+        }
+        if sandboxIntKeys.contains(key) {
+            guard let number = Int(value.isEmpty ? "0" : value) else {
+                return Result(severity: "error", message: "expected an integer")
+            }
+            if number < 0 { return Result(severity: "error", message: "value must be zero or greater") }
+            if key == "sandbox.workdir.undo_ignored.max_mb", number > 1 << 20 {
+                return Result(severity: "error", message: "at most \(1 << 20) MB")
+            }
+            return Result()
+        }
+        if sandboxPortListKeys.contains(key) {
+            for item in splitCSV(value) {
+                guard matches(item, "^[0-9]+$"), let port = Int(item), (1...65535).contains(port) else {
+                    return Result(severity: "error", message: "'\(item)' is not a port between 1 and 65535")
+                }
+            }
+            return Result()
+        }
+        if key == "sandbox.resources.cpu", !value.isEmpty, !matches(value, #"^(\d+(\.\d+)?|\d+m)$"#) {
+            return Result(severity: "error", message: "CPU is cores or millicores, for example 2, 1.5 or 500m")
+        }
+        if key == "sandbox.resources.memory", !value.isEmpty, !matches(value, #"^\d+(\.\d+)?(Ki|Mi|Gi|Ti|K|M|G|T|k)?$"#) {
+            return Result(severity: "error", message: "memory is bytes with an optional suffix, for example 512Mi or 4Gi")
+        }
+        if key == "sandbox.harnesses" {
+            // The gateway refuses only a malformed name; setup, doctor and
+            // image stop at a harness they do not know — a warning, so it
+            // never blocks an unrelated save.
+            let names = splitCSV(value)
+            for name in names where !matches(name, #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#) {
+                return Result(severity: "error", message: "'\(name)' is not a valid name (letters, digits, '.', '_' and '-')")
+            }
+            let unknown = names.filter { resolveSandboxHarness($0) == nil }
+            if !unknown.isEmpty {
+                return Result(severity: "warning", message: "unknown harness \(unknown.joined(separator: ", ")); sandboxes run: "
+                    + sandboxHarnessSpecs.map(\.name).joined(separator: ", "))
+            }
+            return Result()
+        }
+        if key == "sandbox.workdir.undo_ignored.dirs" {
+            for name in splitCSV(value) where !matches(name, #"^\.?[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"#) || name == ".git" {
+                return Result(severity: "error", message: "'\(name)' is not a directory name such as node_modules or .venv")
+            }
+            return Result()
+        }
+        return nil
     }
 }
 
@@ -279,12 +575,16 @@ enum ConfigEditorCatalog {
         ]
     }
 
-    /// The `openshell:` keys (OpenShell 0.1 sandboxes), a port of the TUI's
-    /// `_openshell_section`. Pack-governed keys offer "(inherit)"; keys an
-    /// administrator constrains (openshell.admin) are read-only with the
-    /// reason, and every key is in managed_enterprise.
-    static func openShellSection(config: YAMLNode?) -> ConfigEditorSection {
-        let admin = config?["openshell.admin"]?.mapping ?? [:]
+    /// The sandbox keys (OpenShell 0.1 sandboxes), a port of the TUI's
+    /// `_openshell_section` at runtime 1.0.13. Keys are named in the
+    /// config_version 10 shape (`sandbox.*`, the OpenShell-only keys under
+    /// `sandbox.openshell.*`), which is what 1.0.12+ `apply_config_field`
+    /// takes whatever the file's version; for an older runtime each key is
+    /// spelled `openshell.*` (`runtimeVersion`). Pack-governed keys offer
+    /// "(inherit)"; keys an administrator constrains (sandbox.admin) are
+    /// read-only with the reason, and every key is in managed_enterprise.
+    static func openShellSection(config: YAMLNode?, runtimeVersion: String? = nil) -> ConfigEditorSection {
+        let admin = config?.sandboxValue("sandbox.admin")?.mapping ?? [:]
         var adminValues: [String: Any] = [:]
         for (key, node) in admin {
             switch node {
@@ -299,83 +599,94 @@ enum ConfigEditorCatalog {
         let profiles = ["open", "balanced", "strict"]
         let floor = profiles.firstIndex(of: minProfile) ?? 0
         let inheritBool = ["", "true", "false"]
+        let wrappers = config?.sandboxValue("sandbox.wrappers")?.sequence?.compactMap(\.string) ?? []
+        let configVersion = SandboxConfigKeys.documentConfigVersion(config)
+        let adminKey = SandboxConfigKeys.displayKey(configVersion: configVersion, "sandbox.admin")
 
         var fields: [ConfigEditorField] = [
-            .init(label: "Enabled", key: "openshell.enabled", kind: .bool,
+            .init(label: "Enabled", key: "sandbox.enabled", kind: .bool,
                   hint: "Sandbox listeners and API on the daemon (sandbox setup turns it on)."),
-            .init(label: "OpenShell Binary", key: "openshell.binary", hint: "The upstream openshell CLI."),
-            .init(label: "Gateway Name", key: "openshell.gateway.name",
+            .init(label: "OpenShell Binary", key: "sandbox.openshell.binary", hint: "The upstream openshell CLI."),
+            .init(label: "Gateway Name", key: "sandbox.openshell.gateway.name",
                   hint: "OpenShell gateway registration; empty uses the active one."),
-            .init(label: "Gateway Workspace", key: "openshell.gateway.workspace", hint: "OpenShell workspace; empty is default."),
-            .init(label: "Ingress Port", key: "openshell.ingress_port", kind: .int, hint: "Sandbox hook ingress; 0 is api_port+1."),
-            .init(label: "Egress Port", key: "openshell.egress_port", kind: .int, hint: "DefenseClaw egress proxy; 0 is api_port+2."),
-            .init(label: "Pack", key: "openshell.pack", hint: "Policy pack: open, balanced, strict, a custom pack, or a path."),
-            .init(label: "Pack Dir", key: "openshell.pack_dir", hint: "Custom packs as <name>/pack.yaml."),
-            .init(label: "Profile", key: "openshell.profile", kind: .choice, options: [""] + Array(profiles[floor...]),
+            .init(label: "Gateway Workspace", key: "sandbox.openshell.gateway.workspace", hint: "OpenShell workspace; empty is default."),
+            .init(label: "Ingress Port", key: "sandbox.ingress_port", kind: .int, hint: "Sandbox hook ingress; 0 is api_port+1."),
+            .init(label: "Egress Port", key: "sandbox.openshell.egress_port", kind: .int, hint: "DefenseClaw egress proxy; 0 is api_port+2."),
+            .init(label: "Pack", key: "sandbox.pack", hint: "Policy pack: open, balanced, strict, a custom pack, or a path."),
+            .init(label: "Pack Dir", key: "sandbox.pack_dir", hint: "Custom packs as <name>/pack.yaml."),
+            .init(label: "Profile", key: "sandbox.profile", kind: .choice, options: [""] + Array(profiles[floor...]),
                   hint: "Network profile; (inherit) takes the pack's."
                       + (minProfile.isEmpty ? "" : " Your organization requires at least \(minProfile).")),
-            .init(label: "Skip-permissions (yolo)", key: "openshell.yolo", kind: .choice, options: inheritBool,
+            .init(label: "Skip-permissions (yolo)", key: "sandbox.yolo", kind: .choice, options: inheritBool,
                   hint: "--dangerously-skip-permissions by default."),
-            .init(label: "Model Credential", key: "openshell.llm", kind: .choice,
+            .init(label: "Model Credential", key: "sandbox.llm", kind: .choice,
                   options: ["auto", "none", "anthropic", "claude-oauth", "openai", "bedrock", "gemini"],
                   hint: "What a run shares (sandbox run --llm; the wrappers, TUI and app too). auto: the first key found, Bedrock last."),
-            .init(label: "Keep Headless Sandboxes", key: "openshell.keep_headless", kind: .bool,
+            .init(label: "Keep Headless Sandboxes", key: "sandbox.openshell.keep_headless", kind: .bool,
                   hint: "Keep a --prompt run's sandbox (sandbox run --keep); off deletes it when nothing is left to bring back or undo."),
-            .init(label: "Workdir Mode", key: "openshell.workdir.mode", kind: .choice, options: ["", "mount", "copy"],
+            .init(label: "Workdir Mode", key: "sandbox.workdir.mode", kind: .choice, options: ["", "mount", "copy"],
                   hint: "mount: live folder (Docker driver); copy: untrusted repos, and every run on a MicroVM (vm) gateway."),
-            .init(label: "Secret Masks", key: "openshell.workdir.masks", hint: "Extra secret-file globs, comma-separated."),
-            .init(label: "Unmask", key: "openshell.workdir.unmask", hint: "Masked paths to share, comma-separated."),
-            .init(label: "Max Upload MB", key: "openshell.workdir.max_upload_mb", kind: .int, hint: "Copy-mode upload cap; 0 inherits."),
-            .init(label: "Git Depth", key: "openshell.workdir.git_depth", kind: .int, hint: "Copy-mode history depth."),
-            .init(label: "On Exit", key: "openshell.workdir.on_exit", kind: .choice, options: ["ask", "keep", "undo"],
+            .init(label: "Secret Masks", key: "sandbox.workdir.masks", hint: "Extra secret-file globs, comma-separated."),
+            .init(label: "Unmask", key: "sandbox.workdir.unmask", hint: "Masked paths to share, comma-separated."),
+            .init(label: "Max Upload MB", key: "sandbox.workdir.max_upload_mb", kind: .int, hint: "Copy-mode upload cap; 0 inherits."),
+            .init(label: "Git Depth", key: "sandbox.workdir.git_depth", kind: .int, hint: "Copy-mode history depth."),
+            .init(label: "On Exit", key: "sandbox.workdir.on_exit", kind: .choice, options: ["ask", "keep", "undo"],
                   hint: "End-of-session default."),
-            .init(label: "Undo Restores Ignored Dirs", key: "openshell.workdir.undo_ignored.enabled", kind: .bool,
+            .init(label: "Undo Restores Ignored Dirs", key: "sandbox.workdir.undo_ignored.enabled", kind: .bool,
                   hint: "Keep a copy of node_modules/.venv with each undo point so undo restores them (Linux mount mode; not on a Mac)."),
-            .init(label: "Undo Ignored Max MB", key: "openshell.workdir.undo_ignored.max_mb", kind: .int,
+            .init(label: "Undo Ignored Max MB", key: "sandbox.workdir.undo_ignored.max_mb", kind: .int,
                   hint: "Cap on one undo point's copies; a directory past it is only reported. 0 is 500."),
-            .init(label: "Undo Ignored Dirs", key: "openshell.workdir.undo_ignored.dirs",
+            .init(label: "Undo Ignored Dirs", key: "sandbox.workdir.undo_ignored.dirs",
                   hint: "Directory names kept at any depth, comma-separated; empty is node_modules, .venv, venv."),
-            .init(label: "Egress Block", key: "openshell.egress.block", hint: "Blocked hosts, comma-separated."),
-            .init(label: "Egress Allow", key: "openshell.egress.allow", hint: "Allowlist for balanced/strict, comma-separated."),
-            .init(label: "Egress Unblocked", key: "openshell.egress.unblocked",
+            .init(label: "Egress Block", key: "sandbox.egress.block", hint: "Blocked hosts, comma-separated."),
+            .init(label: "Egress Allow", key: "sandbox.egress.allow", hint: "Allowlist for balanced/strict, comma-separated."),
+            .init(label: "Egress Unblocked", key: "sandbox.egress.unblocked",
                   hint: "'Always' unblocks the daemon wrote, comma-separated."),
-            .init(label: "Egress Ports", key: "openshell.egress.ports", hint: "Proxy ports, comma-separated; empty inherits."),
-            .init(label: "Large Upload MB", key: "openshell.egress.large_upload_mb", kind: .int,
+            .init(label: "Egress Ports", key: "sandbox.egress.ports", hint: "Proxy ports, comma-separated; empty inherits."),
+            .init(label: "Large Upload MB", key: "sandbox.egress.large_upload_mb", kind: .int,
                   hint: "First-seen-host upload alert; 0 inherits."),
-            .init(label: "Block Large Uploads", key: "openshell.egress.block_large_uploads", kind: .bool,
+            .init(label: "Block Large Uploads", key: "sandbox.egress.block_large_uploads", kind: .bool,
                   hint: "Also cut that upload and refuse the host until it is unblocked; off follows the pack."),
-            .init(label: "Blocklist Feed", key: "openshell.egress.feed", kind: .choice, options: ["", "builtin", "none"],
+            .init(label: "Blocklist Feed", key: "sandbox.egress.feed", kind: .choice, options: ["", "builtin", "none"],
                   hint: "The pack's feeds unless set."),
-            .init(label: "Base Image", key: "openshell.image.base", hint: "Overlay base image; empty is the pinned NVIDIA base."),
-            .init(label: "Approval Debounce ms", key: "openshell.approvals.debounce_ms", kind: .int,
+            .init(label: "Base Image", key: "sandbox.openshell.image.base", hint: "Overlay base image; empty is the pinned NVIDIA base."),
+            .init(label: "Trusted CA Bundle", key: "sandbox.openshell.trusted_ca_bundle",
+                  hint: "PEM file of your TLS-inspecting proxy's root CA (absolute or ~/); images are rebuilt to trust it."),
+            .init(label: "Approval Debounce ms", key: "sandbox.approvals.debounce_ms", kind: .int,
                   hint: "Batch approvals until hooks are quiet."),
-            .init(label: "Agent Proposals", key: "openshell.approvals.agent_proposals", kind: .choice, options: inheritBool,
+            .init(label: "Agent Proposals", key: "sandbox.approvals.agent_proposals", kind: .choice, options: inheritBool,
                   hint: "Let the agent propose rules (default on)."),
-            .init(label: "CPU", key: "openshell.resources.cpu", hint: "Per-sandbox CPU, for example 2 or 500m."),
-            .init(label: "Memory", key: "openshell.resources.memory", hint: "Per-sandbox memory, for example 4Gi."),
-            .init(label: "Harnesses", key: "openshell.harnesses", hint: "claudecode, codex (feeds the policy connectors)."),
-            .init(label: "Shell Wrappers", key: "openshell.wrappers", kind: .header,
-                  headerValue: "Change with: defenseclaw sandbox enable|disable <harness>"),
-            .init(label: "MCP Import", key: "openshell.mcp.import", kind: .choice, options: inheritBool,
+            .init(label: "CPU", key: "sandbox.resources.cpu", hint: "Per-sandbox CPU, for example 2 or 500m."),
+            .init(label: "Memory", key: "sandbox.resources.memory", hint: "Per-sandbox memory, for example 4Gi."),
+            .init(label: "Harnesses", key: "sandbox.harnesses", hint: "claudecode, codex (feeds the policy connectors)."),
+            .init(label: "Shell Wrappers", key: "sandbox.wrappers", kind: .header,
+                  headerValue: (wrappers.isEmpty ? "none" : wrappers.joined(separator: ", "))
+                      + "  — change with: defenseclaw sandbox enable|disable <harness>"),
+            .init(label: "MCP Import", key: "sandbox.mcp.import", kind: .choice, options: inheritBool,
                   hint: "Bring the harness's MCP servers along."),
-            .init(label: "MCP Host Ports", key: "openshell.mcp.host_ports",
+            .init(label: "MCP Host Ports", key: "sandbox.mcp.host_ports",
                   hint: "Localhost ports opened for host MCP servers, comma-separated."),
-            .init(label: "Upstream Telemetry", key: "openshell.upstream_telemetry", kind: .bool,
+            .init(label: "Upstream Telemetry", key: "sandbox.openshell.upstream_telemetry", kind: .bool,
                   hint: "Keep OpenShell's anonymous usage telemetry."),
-            .init(label: "Token Delivery", key: "openshell.token_delivery", kind: .choice, options: ["provider", "env"],
+            .init(label: "Token Delivery", key: "sandbox.openshell.token_delivery", kind: .choice, options: ["provider", "env"],
                   hint: "How the sandbox token reaches hooks."),
-            .init(label: "Middleware (experimental)", key: "openshell.middleware.enabled", kind: .bool,
-                  hint: "Supervisor middleware; Phase 3."),
-            .init(label: "Organization Policy", key: "openshell.admin", kind: .header,
+            .init(label: "Organization Policy", key: "sandbox.admin", kind: .header,
                   headerValue: managed ? "Administrator-owned (managed_enterprise)" : "Edit config.yaml directly"),
         ]
-        let locks = SandboxAdminLocks.locks(admin: adminValues, managed: managed, keys: fields.map(\.key))
-        fields = fields.map { field in
-            guard field.kind != .header, let reason = locks[field.key] else { return field }
-            var locked = field
-            locked.kind = .header
-            locked.headerValue = "read-only: \(sandboxAdminMessage); \(reason)"
-            return locked
+        let locks = SandboxAdminLocks.locks(
+            admin: adminValues, managed: managed, keys: fields.map(\.key), adminKey: adminKey
+        )
+        fields = fields.compactMap { field in
+            var out = field
+            if field.kind != .header, let reason = locks[field.key] {
+                out.kind = .header
+                out.headerValue = "read-only: \(sandboxAdminMessage); \(reason)"
+            }
+            // An older runtime's writer takes the `openshell.*` name; a key
+            // it has no name for is not offered.
+            guard let runtimeKey = SandboxConfigKeys.runtimeKey(field.key, runtimeVersion: runtimeVersion) else { return nil }
+            out.key = runtimeKey
+            return out
         }
         return ConfigEditorSection(
             name: "OpenShell Sandboxes",
@@ -389,8 +700,26 @@ enum ConfigEditorCatalog {
 
     /// The full section catalog, in TUI order. Per-connector override groups
     /// are generated for the active roster.
-    static func sections(activeConnectors: [String], config: YAMLNode? = nil) -> [ConfigEditorSection] {
+    /// Whether the installed runtime is `minimum` (major, minor, patch) or
+    /// newer. An unknown version is taken as current, because the app tracks
+    /// the latest runtime (and a 1.0.x save refuses a key it does not model).
+    static func runtime(_ version: String?, atLeast minimum: [Int]) -> Bool {
+        guard let version else { return true }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false).prefix(3)
+            .map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        guard parts.count == 3 else { return true }
+        return !parts.lexicographicallyPrecedes(minimum)
+    }
+
+    static func sections(
+        activeConnectors: [String], config: YAMLNode? = nil, runtimeVersion: String? = nil
+    ) -> [ConfigEditorSection] {
         var sections: [ConfigEditorSection] = []
+        // Rows a runtime older than the one that introduced them does not
+        // model are left out, so the offline editor never offers a key that
+        // runtime would drop.
+        let hasGuardrailLevels = runtime(runtimeVersion, atLeast: [1, 0, 0])
+        let hasRouting = runtime(runtimeVersion, atLeast: [1, 0, 10])
 
         sections.append(ConfigEditorSection(
             name: "General",
@@ -543,6 +872,16 @@ enum ConfigEditorCatalog {
                   options: [""] + detectionStrategies, hint: "Tool-call override; blank=inherit."),
             .init(label: "Rule Pack", key: "guardrail.rule_pack",
                   hint: "default, strict, permissive or a guardrail.custom_packs name."),
+        ]
+        if hasGuardrailLevels {
+            guardrail += [
+                .init(label: "Block At", key: "guardrail.block_at", kind: .choice, options: ["", "CRITICAL", "HIGH", "MEDIUM", "LOW"],
+                      hint: "Lowest severity prompts, completions and tool calls block at; blank=the rule pack's level."),
+                .init(label: "Alert At", key: "guardrail.alert_at", kind: .choice, options: ["", "CRITICAL", "HIGH", "MEDIUM", "LOW"],
+                      hint: "Lowest alert level; blocking severities always alert too. Effective level cannot be above Block At."),
+            ]
+        }
+        guardrail += [
             .init(label: "Judge Sweep", key: "guardrail.judge_sweep", kind: .bool,
                   hint: "Judge all requests in regex_only mode."),
             .init(label: ".. LLM Judge ..", key: "", kind: .header),
@@ -789,6 +1128,44 @@ enum ConfigEditorCatalog {
             ]
         ))
 
+        // tui/panels/setup.py _routing_section / _tokenomics_section (runtime
+        // 1.0.10+): the three scalars the gateway reloads are editable, the
+        // rest is changed with `defenseclaw routing` / `setup tokenomics`.
+        let routingHint = "Change it with defenseclaw routing enable, disable and setup."
+        if hasRouting { sections.append(ConfigEditorSection(
+            name: "Routing",
+            summary: "Model routing: which model answers which request.",
+            help: "Turn routing on or off, pick the classifier and edit the lists with defenseclaw routing; see defenseclaw routing status.",
+            fields: [
+                .init(label: "Routing", key: "routing.enabled", kind: .header, hint: routingHint),
+                .init(label: "Classifier", key: "routing.classifier", kind: .header, hint: routingHint),
+                .init(label: "Default Alias", key: "routing.default_alias", kind: .header,
+                      hint: "Add a model first: defenseclaw routing models add."),
+                .init(label: "Min Confidence", key: "routing.min_confidence",
+                      hint: "0 to 1: a lower classifier confidence counts as no answer."),
+                .init(label: "On Classifier Error", key: "routing.on_classifier_error", kind: .choice, options: ["original", "rules"],
+                      hint: "original: send the request unchanged; rules: ask the built-in rules."),
+                .init(label: "Allow User Override", key: "routing.allow_user_override", kind: .bool,
+                      hint: "A request that names an allowed alias keeps it."),
+            ]
+        )) }
+
+        let tokenomicsHint = "Read-only here. Change it with defenseclaw setup tokenomics --enable or --disable, and defenseclaw routing pricing."
+        if hasRouting { sections.append(ConfigEditorSection(
+            name: "Tokenomics",
+            summary: "Per-call model usage and cost (off by default).",
+            help: "Read-only here: see defenseclaw setup tokenomics and the Routing panel's usage view.",
+            fields: [
+                .init(label: "Enabled", key: "observability.tokenomics.enabled", kind: .header, hint: tokenomicsHint),
+                .init(label: "Local store", key: "observability.tokenomics.local_store_enabled", kind: .header, hint: tokenomicsHint),
+                .init(label: "Retention (days)", key: "observability.tokenomics.local_store_retention_days", kind: .header,
+                      hint: tokenomicsHint),
+                .init(label: "Compute cost", key: "observability.tokenomics.cost_compute", kind: .header, hint: tokenomicsHint),
+                .init(label: "Price table", key: "observability.pricing.version", kind: .header,
+                      hint: "Change prices with defenseclaw routing pricing set or import."),
+            ]
+        )) }
+
         sections.append(ConfigEditorSection(
             name: "Webhooks",
             summary: "Read-only notifier webhook summary.",
@@ -818,7 +1195,7 @@ enum ConfigEditorCatalog {
             ]
         ))
 
-        sections.append(openShellSection(config: config))
+        sections.append(openShellSection(config: config, runtimeVersion: runtimeVersion))
 
         sections.append(ConfigEditorSection(
             name: "Inspect LLM (legacy - read-only)",
@@ -842,14 +1219,20 @@ enum ConfigEditorCatalog {
                 .init(label: "Enabled", key: "decision_model.enabled", kind: .bool, hint: "Off by default. Runs in front of the LLM judge, or alone for the connectors below."),
                 .init(label: "Model", key: "decision_model.model", hint: "Model name the System One endpoint serves."),
                 .init(label: "Endpoint URL", key: "decision_model.base_url", hint: "https, or http to loopback only."),
+                .init(label: "Protocol", key: "decision_model.protocol", kind: .choice, options: ["system-one", "gemini-decisions"],
+                      hint: "system-one (default), or gemini-decisions for Gemini Decision 1."),
                 .init(label: "Token Env", key: "decision_model.api_key_env", hint: "Env var NAME; default DEFENSECLAW_DECISION_MODEL_KEY."),
                 .init(label: "Timeout (s)", key: "decision_model.timeout", hint: "Blank = 1. The judge runs when it is late."),
                 .init(label: "Allow At", key: "decision_model.allow_threshold", hint: "Risk at or below skips the judge. Blank = 0.30."),
                 .init(label: "Block At", key: "decision_model.block_threshold", hint: "Risk at or above is a confident block. Blank = 0.75."),
+                .init(label: "Block Risk Score", key: "decision_model.block_risk_score",
+                      hint: "A confident block also needs risk score >= this (0-2). Blank = 1.5."),
                 .init(label: "Confident Block", key: "decision_model.on_confident_block", kind: .choice, options: ["", "escalate", "decide"],
                       hint: "escalate: the judge still checks it (default). decide: it stands."),
                 .init(label: "Answers Alone For", key: "decision_model.hook_connectors", hint: "Connectors (comma list, or *) answered alone where the judge is off."),
             ]
+            // Protocol and Block Risk Score arrived with runtime 1.0.10.
+            .filter { hasRouting || !["decision_model.protocol", "decision_model.block_risk_score"].contains($0.key) }
         ))
 
         sections.append(ConfigEditorSection(

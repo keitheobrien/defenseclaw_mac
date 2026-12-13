@@ -44,6 +44,7 @@ final class SandboxInspectionStore {
     var history = SandboxInspectionRead<SandboxPolicyHistory>()
     var revision = SandboxInspectionRead<SandboxPolicyDocument>()
     var destinations = SandboxInspectionRead<[SandboxDestination]>()
+    var modelCalls = SandboxInspectionRead<[SandboxModelCalls]>()
     var sandboxLogs = SandboxInspectionRead<[SandboxInspectionEvent]>()
     var gatewayLogs = SandboxInspectionRead<[SandboxInspectionEvent]>()
     private(set) var historyLoading = false
@@ -56,7 +57,7 @@ final class SandboxInspectionStore {
         invalidate()
         target = newTarget
         defense = .init(); effective = .init(); base = .init(); global = .init()
-        history = .init(); revision = .init(); destinations = .init()
+        history = .init(); revision = .init(); destinations = .init(); modelCalls = .init()
         sandboxLogs = .init(); gatewayLogs = .init(); revisionNumber = nil
     }
 
@@ -89,6 +90,10 @@ final class SandboxInspectionStore {
             history.error = message; destinations.error = message; sandboxLogs.error = message; gatewayLogs.error = message
             return
         }
+        guard request.openShell else {
+            await refreshWithoutOpenShell(target: request, read: read)
+            return
+        }
         loading = true
         let epoch = generation
         defer { if generation == epoch { loading = false } }
@@ -113,12 +118,33 @@ final class SandboxInspectionStore {
         global.accept(results.3) { try SandboxInspectionDecoding.policy($0, sandbox: request.sandbox, global: true) }
         history.accept(results.4) { try SandboxInspectionDecoding.history($0, sandbox: request.sandbox) }
         destinations.accept(results.5) { try SandboxInspectionDecoding.destinations($0, sandbox: request.sandbox) }
+        modelCalls.accept(results.5) { try SandboxInspectionDecoding.modelCalls($0, sandbox: request.sandbox) }
         loading = false
         await refreshLogs(read: read)
     }
 
+    /// A sandbox of another backend (runtime 1.0.12+, `sandbox.backend`):
+    /// the `openshell` CLI does not hold its policy or its logs, so only
+    /// the two DefenseClaw reads run, and each OpenShell section says why
+    /// it is empty instead of showing OpenShell's "no such sandbox".
+    private func refreshWithoutOpenShell(target request: SandboxInspectionTarget, read: @escaping Reader) async {
+        loading = true
+        let epoch = generation
+        defer { if generation == epoch { loading = false } }
+        async let dc = read("defenseclaw", ["sandbox", "policy", "explain", "--sandbox", request.sandbox, "--json"])
+        async let dp = read("defenseclaw", ["sandbox", "destinations", request.sandbox, "--json"])
+        let results = await (dc, dp)
+        guard generation == epoch, !Task.isCancelled else { return }
+        defense.accept(results.0, decode: SandboxInspectionDecoding.defensePolicy)
+        destinations.accept(results.1) { try SandboxInspectionDecoding.destinations($0, sandbox: request.sandbox) }
+        modelCalls.accept(results.1) { try SandboxInspectionDecoding.modelCalls($0, sandbox: request.sandbox) }
+        let note = request.notOpenShellNote
+        effective.error = note; base.error = note; global.error = note; history.error = note
+        sandboxLogs.error = note; gatewayLogs.error = note
+    }
+
     func refreshLogs(read: @escaping Reader) async {
-        guard let target, target.valid, !paused else { return }
+        guard let target, target.valid, target.openShell, !paused else { return }
         let epoch = generation
         let args = target.openShellArguments + ["logs", target.sandbox, "--since", "15m", "-n", "200"]
         async let sandbox = read("openshell", args + ["--source", "sandbox"])

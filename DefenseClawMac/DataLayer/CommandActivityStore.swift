@@ -46,6 +46,34 @@ struct CommandActivityEntry: Identifiable, Sendable {
     var output: String
     var sideEffects: [String]
     var suggestedNextAction: String
+    /// What "Run Again" repeats (the TUI Activity panel's `!`), or nil when
+    /// the run cannot be repeated from here.
+    var rerun: Rerun? = nil
+
+    /// The exact binary and argv of a finished run that carried nothing
+    /// secret. The TUI's rerun keeps the run's stdin and environment; the
+    /// Mac keeps neither, so a run that took a value on stdin, in the child
+    /// environment or in a secret-looking argument is simply not offered.
+    struct Rerun: Sendable, Equatable {
+        var binary: String
+        var arguments: [String]
+        var mutation: Bool
+
+        /// nil unless every part of the run is safe to keep in memory and
+        /// repeat as it was. Upgrade and rollback have their own guarded
+        /// flows in Settings and are never repeated from Activity.
+        static func plan(
+            binary: String, arguments: [String], mutation: Bool,
+            hasStandardInput: Bool, hasEnvironment: Bool, summarizedOutput: Bool
+        ) -> Rerun? {
+            guard !hasStandardInput, !hasEnvironment, !summarizedOutput, !arguments.isEmpty,
+                  !["upgrade", "rollback"].contains(arguments[0]),
+                  !CommandLineModel.carriesSecret([binary] + arguments),
+                  // Anything the Activity line itself had to redact.
+                  CommandLineModel.maskedArguments([binary] + arguments) == [binary] + arguments else { return nil }
+            return Rerun(binary: binary, arguments: arguments, mutation: mutation)
+        }
+    }
 
     var duration: TimeInterval {
         (finishedAt ?? Date()).timeIntervalSince(startedAt)
@@ -119,7 +147,12 @@ final class CommandActivityStore {
                 status: .running,
                 output: "",
                 sideEffects: [],
-                suggestedNextAction: ""
+                suggestedNextAction: "",
+                rerun: CommandActivityEntry.Rerun.plan(
+                    binary: binary, arguments: arguments, mutation: mutation,
+                    hasStandardInput: standardInput != nil, hasEnvironment: !environment.isEmpty,
+                    summarizedOutput: outputSummary != nil
+                )
             ),
             at: 0
         )
@@ -211,7 +244,10 @@ final class CommandActivityStore {
         maskedEnvironmentKeys: [String] = []
     ) -> String {
         let environment = maskedEnvironmentKeys.map { "\($0)=••••••" }
-        return (environment + [binary] + arguments).map(ShellQuoting.quote).joined(separator: " ")
+        // command_preview.mask_argv: a secret typed as a flag value (the
+        // palette's command line accepts any argv) is recorded redacted.
+        let visible = CommandLineModel.maskedArguments([binary] + arguments)
+        return (environment + visible).map(ShellQuoting.quote).joined(separator: " ")
     }
 
     private static func inferredEffects(binary: String, arguments: [String], category: String) -> [String] {

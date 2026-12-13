@@ -87,6 +87,57 @@ enum RuntimeContractSurfaceTests {
         precondition(directAlertInvocation.arguments == alertInvocation.arguments)
         precondition(directAlertInvocation.standardInput == "y")
 
+        // Runtime 1.x: exactly the chosen alerts, as the TUI builds the
+        // command (tui/panels/alerts.py::_alert_id_command_args).
+        let first = "01a26c32-c0ff-7ee0-8000-000000000001"
+        let second = "01a26c32-c0ff-7ee0-8000-000000000002-decision"
+        let single = AlertDispositionCommand.exactInvocations(.acknowledge, ids: [first])
+        precondition(single.rejected.isEmpty && single.invocations.count == 1)
+        precondition(single.invocations[0].arguments == ["alerts", "acknowledge", "--id", first],
+                     "one exact ID needs no --yes")
+        precondition(single.invocations[0].standardInput == nil, "an exact-ID command types nothing on stdin")
+        let pair = AlertDispositionCommand.exactInvocations(.dismiss, ids: [second, first, second])
+        precondition(pair.invocations.map(\.arguments) == [["alerts", "dismiss", "--id", first, "--id", second, "--yes"]],
+                     "IDs are unique and sorted, and several IDs confirm with --yes")
+        precondition(!AlertDispositionCommand.suppliesConfirmation(for: pair.invocations[0].arguments)
+                     && AlertDispositionCommand.suppliesConfirmation(for: directAlertInvocation.arguments),
+                     "only the severity selector answers a prompt on stdin")
+
+        // Nothing that is not a gateway alert ID reaches argv.
+        for hostile in ["--severity", "-y", "", "gw:scan-1", "a b", "A1", "id;rm", "id\nx", "../x", "é1",
+                        String(repeating: "a", count: 129)] {
+            precondition(!AlertDispositionCommand.isValidAlertID(hostile), "rejected alert ID: \(hostile.debugDescription)")
+        }
+        for valid in [first, second, "a", "0", "abc_def.ghi-1", String(repeating: "a", count: 128)] {
+            precondition(AlertDispositionCommand.isValidAlertID(valid), "accepted alert ID: \(valid)")
+        }
+        let mixed = AlertDispositionCommand.exactInvocations(.acknowledge, ids: [first, "--yes", "gw:scan-1"])
+        precondition(mixed.rejected == ["--yes", "gw:scan-1"] && mixed.invocations.count == 1
+                     && mixed.invocations[0].arguments == ["alerts", "acknowledge", "--id", first],
+                     "invalid IDs are reported and left out of argv")
+        precondition(AlertDispositionCommand.exactInvocations(.dismiss, ids: ["--id"]).invocations.isEmpty,
+                     "no valid ID means no command")
+
+        // Batches stay under the gateway's selector cap (1,000 IDs).
+        let many = (0..<1_203).map { String(format: "alert-%05d", $0) }
+        let batches = AlertDispositionCommand.exactInvocations(.dismiss, ids: many)
+        let batchSizes = batches.invocations.map { $0.arguments.filter { $0 == "--id" }.count }
+        precondition(batchSizes == [500, 500, 203], "batches of at most 500 IDs: \(batchSizes)")
+        precondition(batches.invocations.allSatisfy { $0.arguments.last == "--yes" && $0.arguments.count <= 2 + 2 * 500 + 1 })
+        precondition(AlertDispositionCommand.maximumIDsPerInvocation <= 1_000)
+        let small = AlertDispositionCommand.exactInvocations(.acknowledge, ids: many, batchSize: 5_000)
+        precondition(small.invocations.count == 3, "a caller cannot raise the batch size past the cap")
+        let lastOfOne = AlertDispositionCommand.exactInvocations(.acknowledge, ids: Array(many.prefix(501)))
+        precondition(lastOfOne.invocations.count == 2 && lastOfOne.invocations[1].arguments == ["alerts", "acknowledge", "--id", many[500]],
+                     "a final batch of one ID carries no --yes")
+
+        precondition(AlertDispositionCommand.supportsExactIDs(runtimeVersion: "1.0.13")
+                     && AlertDispositionCommand.supportsExactIDs(runtimeVersion: " 2.1.0 ")
+                     && !AlertDispositionCommand.supportsExactIDs(runtimeVersion: "0.8.9")
+                     && !AlertDispositionCommand.supportsExactIDs(runtimeVersion: nil)
+                     && !AlertDispositionCommand.supportsExactIDs(runtimeVersion: "unknown"),
+                     "exact IDs are a 1.x CLI feature")
+
         print("Runtime contract surface tests passed")
     }
 

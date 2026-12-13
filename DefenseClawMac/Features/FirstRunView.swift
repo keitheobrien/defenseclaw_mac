@@ -340,11 +340,16 @@ struct FirstRunView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Picker("Fallback hook connector", selection: $connector) {
-                    ForEach(Self.connectors, id: \.self) {
+                // tui/panels/first_run.py: the Connector row offers every
+                // connector init takes, the proxy-backed ones included.
+                Picker("Connector", selection: $connector) {
+                    ForEach(ConnectorOnboarding.firstRunConnectorChoices, id: \.self) {
                         Text(friendlyConnectorName($0)).tag($0)
                     }
                 }
+                Text("The agent to protect. OpenClaw is optional.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
                     Button {
                         discoveryRequested = true

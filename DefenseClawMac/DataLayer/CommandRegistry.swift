@@ -116,6 +116,10 @@ struct CommandDefinition: Identifiable, Hashable, Sendable {
         summary.localizedCaseInsensitiveContains("interactive")
             || arguments.last == "shell"
             || title == "setup galileo"
+            // `keys fill-missing` prompts for each missing key with a hidden
+            // click prompt (cmd_keys.py); the TUI answers it through its PTY.
+            // Without a terminal it lists the keys, then aborts.
+            || arguments.starts(with: ["keys", "fill-missing"])
             || (arguments.first == "substrate" && arguments.count > 1 && ["login", "run", "connect", "pull"].contains(arguments[1]))
     }
 

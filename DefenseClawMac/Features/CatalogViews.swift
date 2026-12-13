@@ -100,10 +100,19 @@ struct SkillsView: View {
     @State private var loadedBinaryPath: String?
     @State private var invocation: CatalogInvocation?
     @State private var showingInstall = false
+    @State private var selectedID: SkillItem.ID?
+
+    private var selectedItem: SkillItem? { filtered.first { $0.id == selectedID } }
+    /// Name → registry source for skills a registry sync promoted.
+    private var registrySources: [String: String] {
+        CatalogDetail.registryAttribution(raw: appState.config.raw, kind: "skill")
+    }
 
     private var filtered: [SkillItem] {
+        // catalog_state.SkillsPanelModel filter fields: name, status, reason,
+        // description, source (plus the connector and verdict columns here).
         filter(items.filter { appState.connectorFilterAllows($0.connector) }) {
-            "\($0.name) \($0.skillDescription) \($0.connector) \($0.status) \($0.verdict)"
+            "\($0.name) \($0.skillDescription) \($0.source) \($0.connector) \($0.status) \($0.verdict)"
         }
     }
 
@@ -114,7 +123,10 @@ struct SkillsView: View {
             isEmpty: loaded && error == nil && filtered.isEmpty,
             isUnavailable: loaded && error != nil && items.isEmpty,
             isLoading: !loaded,
-            emptyMessage: "No skills were reported by `defenseclaw skill list --json`.",
+            emptyMessage: CatalogEmptyState.message(
+                noun: "skills", search: search, connectorFilter: appState.connectorFilter,
+                totalCount: items.count,
+                fallback: "No skills were reported by `defenseclaw skill list --json`."),
             searchPrompt: "Search skills",
             search: $search,
             load: load,
@@ -131,7 +143,8 @@ struct SkillsView: View {
             .dcQuickHelp("Install a skill")
             .disabled(!actionsAvailable)
         } content: {
-            Table(filtered) {
+            let registry = registrySources
+            Table(filtered, selection: $selectedID) {
                 TableColumn("Status") { item in CatalogStatusLabel(status: item.status, verdict: item.verdict) }
                     .width(105)
                 TableColumn("Name", value: \.name)
@@ -140,7 +153,9 @@ struct SkillsView: View {
                 }
                 TableColumn("Scan") { item in CatalogScanLabel(scan: item.scan) }.width(120)
                 TableColumn("Connector", value: \.connector).width(90)
-                TableColumn("Source") { item in SourceText(item.source) }
+                TableColumn("Source") { item in
+                    SourceText(item.source, badge: CatalogDetail.registryBadge(registry[item.name] ?? ""))
+                }
                 TableColumn("") { item in
                     CatalogActionMenu(actions: CatalogActions.skills(item)) { action in
                         invocation = CatalogActions.invocation(action, skill: item)
@@ -148,6 +163,17 @@ struct SkillsView: View {
                     .disabled(!actionsAvailable)
                 }
                 .width(34)
+            }
+        }
+        .dcInspector(isPresented: Binding(get: { selectedItem != nil }, set: { if !$0 { selectedID = nil } })) {
+            if let item = selectedItem {
+                CatalogInspector(
+                    title: item.name, kind: "Skill",
+                    pairs: CatalogDetail.skill(item, registrySource: registrySources[item.name] ?? ""),
+                    description: item.skillDescription,
+                    registryJump: { showInRegistries(type: "skill", name: item.name) },
+                    onClose: { selectedID = nil }
+                )
             }
         }
         .sheet(item: $invocation) { command in
@@ -195,6 +221,11 @@ struct SkillsView: View {
     private func filter<T>(_ values: [T], text: (T) -> String) -> [T] {
         search.isEmpty ? values : values.filter { text($0).localizedCaseInsensitiveContains(search) }
     }
+
+    private func showInRegistries(type: String, name: String) {
+        appState.registryEntryFocus = RegistryEntryFocus(type: type, name: name)
+        appState.selectedPanel = .registries
+    }
 }
 
 // MARK: - MCPs
@@ -212,6 +243,13 @@ struct MCPsView: View {
     @State private var invocation: CatalogInvocation?
     @State private var showingSetForm = false
     @State private var auditHistoryUnavailable = false
+    @State private var selectedID: MCPItem.ID?
+
+    private var selectedItem: MCPItem? { filtered.first { $0.id == selectedID } }
+    /// Name → registry source for MCP servers a registry sync promoted.
+    private var registrySources: [String: String] {
+        CatalogDetail.registryAttribution(raw: appState.config.raw, kind: "mcp")
+    }
 
     private var filtered: [MCPItem] {
         let scoped = items.filter { appState.connectorFilterAllows($0.connector) }
@@ -228,9 +266,12 @@ struct MCPsView: View {
             isEmpty: loaded && error == nil && filtered.isEmpty,
             isUnavailable: loaded && error != nil && items.isEmpty,
             isLoading: !loaded,
-            emptyMessage: warning != nil && !auditHistoryUnavailable
-                ? "No readable MCP entries were returned. Resolve the discovery warning and refresh."
-                : "No MCP servers were reported by `defenseclaw mcp list --json`.",
+            emptyMessage: CatalogEmptyState.message(
+                noun: "MCP servers", search: search, connectorFilter: appState.connectorFilter,
+                totalCount: items.count,
+                fallback: warning != nil && !auditHistoryUnavailable
+                    ? "No readable MCP entries were returned. Resolve the discovery warning and refresh."
+                    : "No MCP servers were reported by `defenseclaw mcp list --json`."),
             searchPrompt: "Search MCPs",
             search: $search,
             load: load,
@@ -247,15 +288,22 @@ struct MCPsView: View {
             .dcQuickHelp("Scan and add or update an MCP server")
             .disabled(!actionsAvailable)
         } content: {
-            Table(filtered) {
+            let registry = registrySources
+            Table(filtered, selection: $selectedID) {
                 TableColumn("Status") { item in CatalogStatusLabel(status: item.status, verdict: item.verdict) }
                     .width(105)
                 TableColumn("Name", value: \.name)
-                TableColumn("Transport", value: \.transport).width(80)
+                TableColumn("Transport") { item in
+                    // The TUI's source cell: transport, then the registry badge.
+                    Text([item.transport, CatalogDetail.registryBadge(registry[item.name] ?? "")]
+                        .filter { !$0.isEmpty }.joined(separator: " "))
+                        .lineLimit(1)
+                }
+                .width(min: 70, ideal: 90)
                 TableColumn("Command / URL") { item in
                     Text(item.endpoint).font(.dcCell.monospaced()).lineLimit(1)
                 }
-                TableColumn("Scan") { item in CatalogScanLabel(scan: item.scan) }.width(120)
+                TableColumn("Scan") { item in MCPScanLabel(item: item) }.width(120)
                 TableColumn("Connector", value: \.connector).width(90)
                 TableColumn("") { item in
                     CatalogActionMenu(actions: CatalogActions.mcps(item)) { action in
@@ -267,9 +315,29 @@ struct MCPsView: View {
             }
         }
         .sheet(isPresented: $showingSetForm) {
-            MCPSetSheet(connectors: appState.configuredConnectors()) { command in
+            MCPSetSheet(
+                connectors: appState.configuredConnectors(),
+                // The TUI opens the form on the selected row's name and scopes
+                // it to that row's connector, else the filtered one
+                // (app._open_mcp_set_form); All writes every connector.
+                initialName: selectedItem?.name ?? "",
+                initialConnector: selectedItem?.connector.nonEmpty ?? appState.connectorFilter
+            ) { command in
                 showingSetForm = false
                 DispatchQueue.main.async { invocation = command }
+            }
+        }
+        .dcInspector(isPresented: Binding(get: { selectedItem != nil }, set: { if !$0 { selectedID = nil } })) {
+            if let item = selectedItem {
+                CatalogInspector(
+                    title: item.name, kind: "MCP",
+                    pairs: CatalogDetail.mcp(item, registrySource: registrySources[item.name] ?? ""),
+                    registryJump: {
+                        appState.registryEntryFocus = RegistryEntryFocus(type: "mcp", name: item.name)
+                        appState.selectedPanel = .registries
+                    },
+                    onClose: { selectedID = nil }
+                )
             }
         }
         .sheet(item: $invocation) { command in
@@ -325,11 +393,16 @@ struct PluginsView: View {
     @State private var loadedBinaryPath: String?
     @State private var invocation: CatalogInvocation?
     @State private var showingInstall = false
+    @State private var selectedID: PluginItem.ID?
+
+    private var selectedItem: PluginItem? { filtered.first { $0.id == selectedID } }
 
     private var filtered: [PluginItem] {
         let scoped = items.filter { appState.connectorFilterAllows($0.connector) }
         return search.isEmpty ? scoped : scoped.filter {
-            "\($0.name) \($0.connector) \($0.status) \($0.verdict) \($0.source)"
+            // catalog_state.PluginsPanelModel filter fields: id, name,
+            // description, origin, status, verdict.
+            "\($0.commandID) \($0.name) \($0.pluginDescription) \($0.category) \($0.connector) \($0.status) \($0.verdict) \($0.source)"
                 .localizedCaseInsensitiveContains(search)
         }
     }
@@ -341,7 +414,10 @@ struct PluginsView: View {
             isEmpty: loaded && error == nil && filtered.isEmpty,
             isUnavailable: loaded && error != nil && items.isEmpty,
             isLoading: !loaded,
-            emptyMessage: "No plugins were reported by `defenseclaw plugin list --json`.",
+            emptyMessage: CatalogEmptyState.message(
+                noun: "plugins", search: search, connectorFilter: appState.connectorFilter,
+                totalCount: items.count,
+                fallback: "No plugins were reported by `defenseclaw plugin list --json`."),
             searchPrompt: "Search plugins",
             search: $search,
             load: load,
@@ -358,7 +434,7 @@ struct PluginsView: View {
             .dcQuickHelp("Install a plugin")
             .disabled(!actionsAvailable)
         } content: {
-            Table(filtered) {
+            Table(filtered, selection: $selectedID) {
                 TableColumn("Status") { item in CatalogStatusLabel(status: item.status, verdict: item.verdict) }
                     .width(105)
                 TableColumn("Name", value: \.name)
@@ -379,6 +455,16 @@ struct PluginsView: View {
         .sheet(item: $invocation) { command in
             CatalogCommandSheet(invocation: command) { Task { await load() } }
                 .environment(appState)
+        }
+        .dcInspector(isPresented: Binding(get: { selectedItem != nil }, set: { if !$0 { selectedID = nil } })) {
+            if let item = selectedItem {
+                CatalogInspector(
+                    title: item.name, kind: "Plugin",
+                    pairs: CatalogDetail.plugin(item),
+                    description: item.pluginDescription,
+                    onClose: { selectedID = nil }
+                )
+            }
         }
         .sheet(isPresented: $showingInstall) {
             CatalogInstallSheet(resource: "plugin", connectors: appState.configuredConnectors()) { command in
@@ -429,14 +515,18 @@ struct ToolsView: View {
     @State private var warning: String?
     @State private var loaded = false
     @State private var invocation: CatalogInvocation?
+    @State private var selectedID: ToolItem.ID?
+
+    private var selectedItem: ToolItem? { filtered.first { $0.id == selectedID } }
 
     private var filtered: [ToolItem] {
         // Tools special-case (TUI): an untagged override row stays visible
-        // under any connector filter iff its scope is empty (global rows apply
-        // everywhere); source-scoped untagged rows show only under All.
+        // under any connector filter iff it is a global rule (global rows apply
+        // everywhere; `tool list --json` words that scope "global", the audit
+        // rows leave it empty); source-scoped untagged rows show only under All.
         let scoped = items.filter { item in
             if appState.connectorFilterAllows(item.connector) { return true }
-            return item.connector.isEmpty && item.scope.isEmpty
+            return item.connector.isEmpty && (item.scope.isEmpty || item.scope == "global")
         }
         return search.isEmpty ? scoped : scoped.filter {
             "\($0.name) \($0.summary) \($0.connector) \($0.scope) \($0.status)"
@@ -451,14 +541,18 @@ struct ToolsView: View {
             isEmpty: loaded && error == nil && filtered.isEmpty,
             isUnavailable: loaded && error != nil && items.isEmpty,
             isLoading: !loaded,
-            emptyMessage: "No tool policy rows. Unblocked tools do not appear in this table.",
+            emptyMessage: CatalogEmptyState.message(
+                noun: "tool rules", search: search, connectorFilter: appState.connectorFilter,
+                totalCount: items.count,
+                fallback: "No tool policy rows yet. Unblocked tools do not appear in this table. "
+                    + CatalogEmptyState.toolsAddHint),
             searchPrompt: "Search tools",
             search: $search,
             load: load
         ) {
             EmptyView()
         } content: {
-            Table(filtered) {
+            Table(filtered, selection: $selectedID) {
                 TableColumn("Status") { item in CatalogStatusLabel(status: item.status, verdict: "") }.width(90)
                 TableColumn("Tool", value: \.name)
                 TableColumn("Reason") { item in
@@ -472,6 +566,11 @@ struct ToolsView: View {
                     }
                 }
                 .width(34)
+            }
+        }
+        .dcInspector(isPresented: Binding(get: { selectedItem != nil }, set: { if !$0 { selectedID = nil } })) {
+            if let item = selectedItem {
+                CatalogInspector(title: item.name, kind: "Tool", pairs: CatalogDetail.tool(item), onClose: { selectedID = nil })
             }
         }
         .sheet(item: $invocation) { command in
@@ -709,6 +808,7 @@ private struct CatalogCommandSheet: View {
                 runID: commandID,
                 title: invocation.title,
                 arguments: invocation.arguments,
+                environment: invocation.environment,
                 mutation: invocation.changesState,
                 category: "catalog",
                 origin: "Catalog",
@@ -734,8 +834,13 @@ private struct CatalogCommandSheet: View {
     }
 }
 
+/// The TUI's Add/Update MCP Server form (screens/mcp_set_form.py): name,
+/// exactly one of Command or URL, optional args, transport (blank = the CLI
+/// infers it), env pairs and skip-scan.
 private struct MCPSetSheet: View {
     let connectors: [String]
+    var initialName = ""
+    var initialConnector = ""
     let onReview: (CatalogInvocation) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -743,21 +848,28 @@ private struct MCPSetSheet: View {
     @State private var command = ""
     @State private var commandArguments = ""
     @State private var url = ""
-    @State private var transport = "stdio"
+    @State private var transport = ""
+    @State private var environmentPairs = ""
     @State private var connector = "all"
     @State private var skipScan = false
 
-    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var trimmedCommand: String { command.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var trimmedArguments: String { commandArguments.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var trimmedURL: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var inputIsValid: Bool {
-        guard !trimmedName.isEmpty else { return false }
-        switch transport {
-        case "stdio": return !trimmedCommand.isEmpty && trimmedURL.isEmpty
-        case "sse": return trimmedCommand.isEmpty && trimmedArguments.isEmpty && !trimmedURL.isEmpty
-        default: return false
+    private var built: Result<CatalogInvocation, MCPSetValidationError> {
+        do {
+            return .success(try CatalogActions.mcpSet(
+                name: name, command: command, arguments: commandArguments, url: url,
+                transport: transport, env: environmentPairs, skipScan: skipScan,
+                connector: connector == "all" ? "" : connector
+            ))
+        } catch let error as MCPSetValidationError {
+            return .failure(error)
+        } catch {
+            return .failure(MCPSetValidationError(message: error.localizedDescription))
         }
+    }
+
+    private var validationMessage: String? {
+        if case .failure(let error) = built { return error.message }
+        return nil
     }
 
     var body: some View {
@@ -767,13 +879,15 @@ private struct MCPSetSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
             Form {
                 TextField("Name", text: $name)
-                TextField("Command", text: $command, prompt: Text("npx, uvx, node…"))
+                TextField("Command", text: $command, prompt: Text("npx, uvx — exactly one of Command or URL"))
                 TextField("Arguments", text: $commandArguments, prompt: Text("JSON array or comma-separated"))
-                TextField("URL", text: $url, prompt: Text("https://…"))
+                TextField("URL", text: $url, prompt: Text("https://… (SSE or HTTP)"))
                 Picker("Transport", selection: $transport) {
+                    Text("Auto").tag("")
                     Text("stdio").tag("stdio")
                     Text("sse").tag("sse")
                 }
+                TextField("Environment", text: $environmentPairs, prompt: Text("KEY=VAL, comma-separated"))
                 Picker("Connector", selection: $connector) {
                     Text("All configured connectors").tag("all")
                     ForEach(connectors, id: \.self) { Text($0).tag($0) }
@@ -781,35 +895,34 @@ private struct MCPSetSheet: View {
                 Toggle("Skip security scan", isOn: $skipScan)
             }
             .formStyle(.grouped)
+            Text("Environment values are passed to the command's process only; they are never placed on the command line.")
+                .font(.caption2).foregroundStyle(.secondary)
+            if let validationMessage, !name.isEmpty || !command.isEmpty || !url.isEmpty || !environmentPairs.isEmpty {
+                Label(validationMessage, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(Cisco.orange)
+            }
             Spacer()
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Review") { onReview(invocation) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Cisco.blue)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!inputIsValid)
+                Button("Review") {
+                    if case .success(let invocation) = built { onReview(invocation) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Cisco.blue)
+                .keyboardShortcut(.defaultAction)
+                .disabled(validationMessage != nil)
             }
         }
         .padding(18)
-        .frame(width: 520, height: 430)
-    }
-
-    private var invocation: CatalogInvocation {
-        var args = ["mcp", "set", trimmedName]
-        if transport == "stdio" {
-            args += ["--command", trimmedCommand]
-            if !trimmedArguments.isEmpty { args += ["--args", trimmedArguments] }
-        } else if transport == "sse" {
-            args += ["--url", trimmedURL]
+        .frame(width: 520, height: 520)
+        .onAppear {
+            if name.isEmpty { name = initialName }
+            let wanted = initialConnector.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if connector == "all", let match = connectors.first(where: { $0.lowercased() == wanted }) {
+                connector = match
+            }
         }
-        args += ["--transport", transport]
-        if connector != "all" { args += ["--connector", connector] }
-        if skipScan { args.append("--skip-scan") }
-        return CatalogInvocation(title: "Set MCP server \(trimmedName)", arguments: args,
-                                 detail: "Scan and write this MCP server to connector configuration.",
-                                 requiresConfirmation: true, destructive: false)
     }
 }
 
@@ -947,15 +1060,90 @@ private struct CatalogScanLabel: View {
     }
 }
 
-private struct SourceText: View {
-    let source: String
-    init(_ source: String) { self.source = source }
+/// The MCP Scan cell. `mcp list --json` reports the latest scan as one
+/// severity word, a failed newest scan as `last_scan_error` (the older result
+/// is then only the last good one), and a server the agent skips as
+/// `not_loaded` (cmd_mcp._mcp_list_json_items).
+private struct MCPScanLabel: View {
+    let item: MCPItem
 
     var body: some View {
-        Text(source.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+        if !item.lastScanError.isEmpty, item.scan == nil {
+            Label("Scan failed", systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(Cisco.orange)
+                .lineLimit(1)
+                .help(tooltip)
+        } else {
+            CatalogScanLabel(scan: item.scan).help(tooltip)
+        }
+    }
+
+    private var tooltip: String {
+        var lines: [String] = []
+        if !item.lastScanError.isEmpty { lines.append("Last scan failed: \(item.lastScanError)") }
+        if !item.lastGoodSeverity.isEmpty { lines.append("Last good scan: \(item.lastGoodSeverity)") }
+        if !item.notLoaded.isEmpty { lines.append("Not loaded: \(item.notLoaded)") }
+        if let target = item.scan?.target, !target.isEmpty { lines.append(target) }
+        return lines.joined(separator: "\n")
+    }
+}
+
+private struct SourceText: View {
+    let source: String
+    /// `registry:<id>` for an asset a registry sync promoted
+    /// (catalog_state.catalog_row_cells), else empty.
+    let badge: String
+    init(_ source: String, badge: String = "") {
+        self.source = source
+        self.badge = badge
+    }
+
+    var body: some View {
+        Text([source.replacingOccurrences(of: NSHomeDirectory(), with: "~"), badge]
+            .filter { !$0.isEmpty }.joined(separator: " "))
             .font(.caption.monospaced())
             .foregroundStyle(.secondary)
             .lineLimit(1)
+    }
+}
+
+/// The row detail the TUI opens with Enter (catalog_state.catalog_detail_text):
+/// status, the enforcement decisions, the scan posture and where the row came
+/// from. Row actions stay in the table's action menu.
+private struct CatalogInspector: View {
+    let title: String
+    let kind: String
+    let pairs: [(String, String)]
+    var description: String = ""
+    /// The TUI's `R` on a Skills or MCPs row: show its registry entry.
+    var registryJump: (() -> Void)? = nil
+    let onClose: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                DCInspectorHeader(title, onClose: onClose) {
+                    Text(kind).font(.caption).foregroundStyle(.secondary)
+                }
+                KeyValueGrid(pairs: pairs)
+                if !description.isEmpty {
+                    Divider()
+                    DCInspectorSectionTitle("Description")
+                    Text(description)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let registryJump {
+                    Divider()
+                    Button("Show in Registries", action: registryJump)
+                        .help("Show this entry in the Registries panel")
+                }
+            }
+            .padding(12)
+        }
     }
 }
 

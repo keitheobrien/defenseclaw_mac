@@ -54,6 +54,69 @@ enum StructuredDetailParser {
         return result
     }
 
+    /// tui/panels/audit.py::_DETAIL_KEY_LABELS — raw kv keys whose plain
+    /// title-cased form is opaque ("action" is the decision of a hook row).
+    private static let auditKeyLabels: [String: String] = [
+        "connector": "Connector", "action": "Decision", "raw_action": "Decision (raw)",
+        "severity": "Severity (decision)", "mode": "Enforcement mode", "would_block": "Would block",
+        "elapsed": "Elapsed", "duration_ms": "Elapsed (ms)", "tool": "Tool", "raw_args": "Tool args",
+        "raw_payload": "Raw payload", "raw_content": "Raw content", "request_id": "Request ID",
+        "reason": "Reason", "result": "Result", "bytes": "Bytes", "source": "Source",
+        "event": "Hook event", "hook": "Hook event", "decision": "Decision",
+        "registry_status": "Registry status", "registry_configured": "Registry configured",
+        "skill_name_raw": "Skill name (raw)", "source_path": "Source path", "surface": "Surface",
+    ]
+
+    /// tui/panels/audit.py::_DETAIL_KEY_ORDER — known keys first, in this
+    /// order; anything else follows in the order it appeared.
+    private static let auditKeyOrder = [
+        "connector", "tool", "action", "raw_action", "severity", "mode", "decision", "reason",
+        "would_block", "elapsed", "duration_ms", "result", "bytes", "source", "raw_args",
+        "raw_content", "raw_payload", "request_id",
+    ]
+
+    /// tui/panels/audit.py::_structured_detail_rows — a hook or gateway
+    /// row's `key=value` details as ordered, labelled rows. The defaults of
+    /// every passing hook call (`severity=NONE`, and `would_block=false` in
+    /// observe mode) are left out so they do not bury the fields that say
+    /// something. Empty when the record does not start as key=value pairs.
+    static func auditRows(_ details: String) -> [(String, String)] {
+        let characters = Array(details)
+        var index = skipWhitespace(in: characters, from: 0)
+        var order: [String] = []
+        var values: [String: String] = [:]
+        while index < characters.count {
+            guard let pair = parsePair(in: characters, from: index) else { break }
+            if values[pair.key] == nil { order.append(pair.key) }
+            values[pair.key] = pair.value
+            index = skipWhitespace(in: characters, from: pair.nextIndex)
+        }
+        guard !values.isEmpty else { return [] }
+        let observe = values["mode"] == "observe"
+        func label(_ key: String) -> String {
+            auditKeyLabels[key] ?? key.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        func shown(_ key: String, _ value: String) -> String {
+            if ["would_block", "registry_configured"].contains(key) {
+                if value == "true" { return "yes" }
+                if value == "false" { return "no" }
+            }
+            return displayValue(value)
+        }
+        var rows: [(String, String)] = []
+        for key in auditKeyOrder {
+            guard let value = values[key] else { continue }
+            if key == "severity", value.uppercased() == "NONE" { continue }
+            if key == "would_block", value == "false", observe { continue }
+            rows.append((label(key), shown(key, value)))
+        }
+        let known = Set(auditKeyOrder)
+        for key in order where !known.contains(key) {
+            rows.append((label(key), shown(key, values[key] ?? "")))
+        }
+        return rows
+    }
+
     static func prettyJSON(_ raw: String) -> String {
         guard let data = raw.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data),

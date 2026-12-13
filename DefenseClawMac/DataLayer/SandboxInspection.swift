@@ -7,13 +7,35 @@ struct SandboxInspectionTarget: Equatable, Sendable {
     let sandbox: String
     let gateway: String
     let workspace: String
+    /// The sandbox backend the sandbox runs on (the list row's `backend`,
+    /// runtime 1.0.12+); empty from a daemon of a release before backends,
+    /// which ran OpenShell only.
+    var backend = ""
 
     static func validName(_ value: String) -> Bool {
         !value.isEmpty && value.count <= 160 && value.first != "-"
             && value.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "-_.".unicodeScalars.contains($0) }
     }
-    var valid: Bool { Self.validName(sandbox) && Self.validName(gateway) && Self.validName(workspace) }
+    /// Whether the `openshell` CLI holds this sandbox's policy and logs.
+    /// Another backend keeps its own policy (`sandbox policy show
+    /// --rendered` prints it), so the OpenShell reads would name a sandbox
+    /// OpenShell does not have.
+    var openShell: Bool {
+        let name = backend.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty || name == SandboxBackend.defaultName
+    }
+    /// The DefenseClaw reads need only the sandbox; the OpenShell ones also
+    /// name its gateway and workspace.
+    var valid: Bool {
+        Self.validName(sandbox) && (!openShell || (Self.validName(gateway) && Self.validName(workspace)))
+    }
     var openShellArguments: [String] { ["--gateway", gateway, "--workspace", workspace, "--color", "never"] }
+
+    /// What the OpenShell sections say for a sandbox of another backend.
+    var notOpenShellNote: String {
+        "Not available for this backend: \(sandbox) runs on \(SandboxBackend.label(backend)), and these are OpenShell reads. "
+            + "See the policy it runs with in Terminal: defenseclaw sandbox policy show --sandbox \(sandbox) --rendered"
+    }
 }
 
 struct SandboxInspectionField: Identifiable, Equatable, Sendable {
@@ -61,7 +83,20 @@ struct SandboxPolicyHistory: Sendable {
 struct SandboxDestination: Identifiable, Sendable {
     var host: String
     var fields: [SandboxInspectionField]
+    /// What the host is and how much it was used, as the TUI's sandbox
+    /// detail words a destination (sandbox_state.destination_pairs).
+    var summary = ""
     var id: String { fields.first?.key ?? host }
+}
+
+/// One model the sandbox called, from the `models` list of
+/// `sandbox destinations --json` (the TUI detail's "Model calls" rows).
+struct SandboxModelCalls: Identifiable, Equatable, Sendable {
+    var label: String
+    var calls: Int
+    var failed: Int
+    var id: String { label }
+    var text: String { "\(label): \(calls)" + (failed > 0 ? " (\(failed) failed)" : "") }
 }
 
 struct SandboxInspectionEvent: Identifiable, Equatable, Sendable {
@@ -181,7 +216,8 @@ enum SandboxInspectionDecoding {
         guard obj["pack"] is String, let settings = obj["settings"] as? [[String: Any]] else {
             throw SandboxInspectionError.invalid("Resolved DefenseClaw policy is unavailable in this runtime response.")
         }
-        var rows = fields(obj.filter { ["pack", "pack_source", "pack_digest", "profile", "network_mode", "approvals", "admin", "workspace", "violations"].contains($0.key) })
+        // `backend` (runtime 1.0.12+) is the backend of the explained sandbox.
+        var rows = fields(obj.filter { ["backend", "pack", "pack_source", "pack_digest", "profile", "network_mode", "approvals", "admin", "workspace", "violations"].contains($0.key) })
         rows += settings.prefix(400).enumerated().map { index, row in
             let key = row["key"] as? String ?? "setting \(index)"
             return SandboxInspectionField(key: "settings[\(index)]." + safe(key),
@@ -235,7 +271,74 @@ enum SandboxInspectionDecoding {
             guard let host = row["host"] as? String, !host.isEmpty else {
                 throw SandboxInspectionError.invalid("Destination response has no host.")
             }
-            return .init(host: safe(host), fields: fields(row, prefix: "destination[\(index)]"))
+            return .init(host: safe(host), fields: fields(row, prefix: "destination[\(index)]"),
+                         summary: destinationSummary(row))
+        }
+    }
+
+    /// sandbox_state._DESTINATION_KINDS: how a destination kind reads.
+    private static let destinationKinds = [
+        "model_provider": "model provider", "harness_vendor": "harness vendor",
+        "other_ai_api": "shadow AI", "unknown_ai": "shadow AI?",
+    ]
+
+    private static func count(_ value: Any?) -> Int {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite else { return 0 }
+        return max(0, number.intValue)
+    }
+
+    /// One destination in a line: what kind of host it is (an AI provider,
+    /// or why a refused host was refused), how many requests reached it and
+    /// how many were refused or failed upstream, and the program that last
+    /// connected (with the process tree on, its lineage)
+    /// (sandbox_state.destination_pairs and _destination_program). The
+    /// sandbox chooses its processes' names, so they are shown through
+    /// `safe`.
+    static func destinationSummary(_ row: [String: Any]) -> String {
+        let kind = (row["kind"] as? String) ?? ""
+        var what = destinationKinds[kind] ?? (kind.isEmpty ? "other" : kind.replacingOccurrences(of: "_", with: " "))
+        var provider = (row["provider"] as? String) ?? ""
+        if provider.isEmpty, kind == "blocked" { provider = SandboxReasonLabels.label((row["category"] as? String) ?? "") }
+        if !provider.isEmpty { what += " (\(provider))" }
+        // Failed counts what the proxy allowed and the host did not take
+        // (sandboxcli.destinationRequests, GAP-0284).
+        let failed = count(row["failed"])
+        let requests = count(row["connections"]) + count(row["tunnels"]) + failed
+        let refused = count(row["refused"]) + count(row["blocked"])
+        var counts = requests == 1 ? "1 request" : "\(requests) requests"
+        if refused > 0 { counts += ", \(refused) refused" }
+        if failed > 0 { counts += ", \(failed) failed upstream" }
+        var parts = [what, counts]
+        let lineage = ((row["lineage"] as? [Any]) ?? []).compactMap { $0 as? [String: Any] }
+        if lineage.count >= 2 {
+            parts.append(lineage.prefix(16).map { process -> String in
+                let comm = (process["comm"] as? String) ?? ""
+                if !comm.isEmpty { return comm }
+                let exe = ((process["exe"] as? String) ?? "").split(separator: "/").last.map(String.init) ?? ""
+                return exe.isEmpty ? String(count(process["pid"])) : exe
+            }.joined(separator: " ← "))
+        } else if let binary = ((row["binaries"] as? [Any]) ?? []).compactMap({ $0 as? String }).last(where: { !$0.isEmpty }) {
+            parts.append(binary)
+        }
+        return safe(parts.joined(separator: " · "), limit: 512)
+    }
+
+    /// The models the sandbox called, from the same answer as the
+    /// destinations (`models`, omitted when there were none).
+    static func modelCalls(_ text: String, sandbox: String) throws -> [SandboxModelCalls] {
+        let obj = try object(text)
+        guard obj["name"] as? String == sandbox else {
+            throw SandboxInspectionError.invalid("No matching destination list was returned.")
+        }
+        let rows = ((obj["models"] as? [Any]) ?? []).compactMap { $0 as? [String: Any] }
+        var seen = Set<String>()
+        return rows.prefix(50).compactMap { row in
+            let label = [row["provider"], row["model"]].compactMap { $0 as? String }.filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let shown = safe(label.isEmpty ? "—" : label, limit: 160)
+            guard seen.insert(shown).inserted else { return nil }
+            return SandboxModelCalls(label: shown, calls: count(row["calls"]), failed: count(row["failed"]))
         }
     }
 

@@ -9,7 +9,7 @@ import json
 import sys
 
 
-def snapshot(config, sandbox_json="", sandbox_error=""):
+def snapshot(config, sandbox_json="", sandbox_error="", secret_flow_json="", secret_flow_error=""):
     from defenseclaw.tui.policy_panel import read_policy_catalog
     from defenseclaw.tui.services import policy_state as p
 
@@ -24,6 +24,29 @@ def snapshot(config, sandbox_json="", sandbox_error=""):
         model.apply_sandbox_json(sandbox_json)
     else:
         model.set_sandbox_error(sandbox_error or "Sandbox pack catalog unavailable")
+    # The Chains view leads with the Secret flow tracking summary. Its live
+    # part (tracked sessions, recent hits) is the gateway's
+    # GET /v1/guardrail/secret-flow, which the app reads and hands over
+    # (policy_panel._load_secret_flow). Without it the summary must say the
+    # hits are unavailable, never "none recorded".
+    if hasattr(model, "apply_secret_flow"):
+        flow = None
+        if secret_flow_json:
+            try:
+                flow = json.loads(secret_flow_json)
+            except ValueError:
+                flow = None
+            if not isinstance(flow, dict):
+                flow, secret_flow_error = None, "the gateway returned a malformed secret-flow view"
+        if flow is not None:
+            hits = [hit for hit in (flow.get("recent_hits") or []) if isinstance(hit, dict)]
+            try:
+                tracked = int(flow.get("tracked_sessions") or 0)
+            except (TypeError, ValueError):
+                tracked = 0
+            model.apply_secret_flow(hits, tracked=tracked)
+        else:
+            model.set_secret_flow_error(secret_flow_error or "gateway not reachable")
 
     def action(intent, group, consequence="", weaker=False):
         return dict(title=intent.label, group=group, arguments=list(intent.args),
@@ -44,6 +67,19 @@ def snapshot(config, sandbox_json="", sandbox_error=""):
             result.append(dict(title="Validate " + pack.name, group="Validate pack",
                                arguments=["guardrail", "validate-pack", pack.path, "--json"],
                                consequence="Validate without changing policy.", weaker=False, mutation=False))
+        # The picker's "Custom folder…" (screens/rule_pack_picker): a pack
+        # folder outside the discovered list. The app fills in the folder the
+        # user chooses, validates it, then runs the same use-pack command.
+        folder_intent = p.use_pack_intent("{folder}", connector)
+        detail = f"Use {{name}} ({{folder}}) for {connector or 'all connectors'}."
+        overrides = model.override_connectors() if not connector else ()
+        if overrides:
+            detail += " Clears connector pack overrides: " + ", ".join(overrides) + "."
+        detail += " Explicit guardrail thresholds remain in effect. The folder is validated before the pack is changed."
+        replaced = model.packs_for_scope(connector)
+        result.append(dict(title=folder_intent.label, group="Rule pack", arguments=list(folder_intent.args),
+                           consequence=detail, weaker=False, mutation=True, customFolder=True,
+                           weakerNames=[name for name in p.PACK_STRICTNESS if p.pack_weakens(replaced, name)]))
         return result
 
     def actions():
@@ -91,11 +127,18 @@ def snapshot(config, sandbox_json="", sandbox_error=""):
             pack = model.selected_protection()
             if pack is None or pack.status != "selectable":
                 return []
+            scope_row = model.selected_scope()
             enable = pack.name not in model.scope_protection()
-            connector = model.connector_of(model.selected_scope())
+            # As the TUI runs it (policy_panel._protection_flow): on a
+            # single-connector install the connector scope is the global pack,
+            # so no --connector (PoliciesPanelModel.command_connector).
+            connector = model.command_connector(scope_row)
+            detail = (f"{'Enable' if enable else 'Disable'} {pack.title} for {connector or 'global'}. "
+                      + pack.summary + " Existing custom rules are preserved by the runtime.")
+            if model.connector_of(scope_row) and not connector:
+                detail += " This install has one connector, so this changes the global pack."
             return [action(p.protection_intent(pack.name, enable=enable, connector=connector),
-                           "Protection", f"{'Enable' if enable else 'Disable'} {pack.title} for {connector or 'global'}. "
-                           + pack.summary + " Existing custom rules are preserved by the runtime.", not enable)]
+                           "Protection", detail, not enable)]
         if model.view == "policies":
             row = model.selected_policy()
             if row is None:
@@ -141,17 +184,25 @@ def snapshot(config, sandbox_json="", sandbox_error=""):
                       read.pack_error if view == "packs" else "",
                       read.posture_error if view in ("posture", "optin", "families", "chains") else "",
                       model.sandbox_error if view == "sandbox_packs" else ""]
+            # The view's status line (PoliciesPanelModel.headline) for this
+            # scope; the scope picker replaces the TUI's dropdown mark.
+            model.scope_index = scope_index
+            headline = model.headline(0).replace(" ▾", "") if hasattr(model, "headline") else ""
             views.append(dict(id=view, scope=scope if view in ("optin", "families") else "",
                               title=p.VIEW_TITLES[view], columns=list(columns), rows=rows,
-                              empty=model.empty_state(), error="; ".join(x for x in errors if x)))
-    return dict(scopes=scopes, views=views)
+                              empty=model.empty_state(), error="; ".join(x for x in errors if x),
+                              headline=headline))
+    # "● default policy · default pack · N of M opt-in packs · K chains (B can block)".
+    header = model.header(0) if hasattr(model, "header") else ""
+    return dict(scopes=scopes, views=views, header=header)
 
 
 if __name__ == "__main__":
     from defenseclaw import config as dc_config
     payload = json.loads(sys.stdin.read() or "{}")
     try:
-        result = snapshot(dc_config.load(), payload.get("sandbox_json", ""), payload.get("sandbox_error", ""))
+        result = snapshot(dc_config.load(), payload.get("sandbox_json", ""), payload.get("sandbox_error", ""),
+                          payload.get("secret_flow_json", ""), payload.get("secret_flow_error", ""))
     except ModuleNotFoundError as error:
         if error.name not in ("defenseclaw.tui.policy_panel", "defenseclaw.tui.services.policy_state"):
             raise

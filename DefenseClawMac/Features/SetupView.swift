@@ -96,6 +96,20 @@ struct WizardDefinition: Identifiable {
     /// Optional live-config prefill: values derived from config.yaml override
     /// static defaults so an untouched apply never resets current posture.
     var liveDefaults: ((YAMLNode) -> [String: String])? = nil
+    /// Exact argv builder that also sees the values the form opened on (the
+    /// TUI field's `default`): a field left at the value it opened on emits
+    /// no flag, so an untouched Run never rewrites a setting the CLI keeps
+    /// when the flag is omitted. Takes precedence over `commandBuilder`.
+    var baselineCommandBuilder: ((_ values: [String: String], _ opened: [String: String]) -> [[String]])? = nil
+    /// tui/panels/setup.py _DEPENDENT_FIELD_REBUILDERS: when one of `drivers`
+    /// changes, `seed` re-derives the dependent fields from config.yaml for
+    /// the new selection (their values and the baseline they opened on), so
+    /// one connector's policy is never shown, or written, for another.
+    var dependentDefaults: (drivers: [String], seed: (YAMLNode, [String: String]) -> [String: String])? = nil
+    /// Values computed from the form's other values — visibility drivers a
+    /// field's three ANDed `visibleWhen` rules cannot express (an OR, a
+    /// fourth condition). Never edited, never emitted.
+    var derivedValues: (([String: String]) -> [String: String])? = nil
     let fields: [WizardField]
 }
 
@@ -107,6 +121,68 @@ struct SetupView: View {
     @State private var showRedactionPolicy = false
     @State private var showRuntimeControls = false
     @State private var wizardSearch = ""
+    /// What the Status column's read-only probes reported (`keys list
+    /// --json`, `setup observability list --json`); nil until they answer.
+    @State private var statusCredentials: SetupTaskCatalog.Credentials?
+    @State private var statusDestinations: [SetupTaskCatalog.Destination]?
+
+    /// What each task is rated from (setup_catalog.task_status): config.yaml,
+    /// the configured connector set, gateway reachability and the probes.
+    private var statusInputs: SetupTaskCatalog.Inputs {
+        let config = appState.config
+        let single = config.activeConnector
+        return SetupTaskCatalog.Inputs(
+            raw: config.raw,
+            activeConnectors: config.connectors.isEmpty ? (single.isEmpty ? [] : [single]) : config.connectors,
+            gatewayReachable: appState.gatewayReachable,
+            credentials: statusCredentials,
+            destinations: statusDestinations
+        )
+    }
+
+    /// The TUI loads the credential snapshot and the observability plan as
+    /// the Setup panel opens. Both are listings (no values, nothing written)
+    /// and run unrecorded, like the config catalog dump.
+    private func loadTaskStatusProbes() async {
+        let generation = appState.installationGeneration
+        let cli = appState.cli
+        async let keys = cli.run(arguments: ["keys", "list", "--json"], mutation: false)
+        async let plan = cli.run(arguments: ["setup", "observability", "list", "--json"], mutation: false)
+        let (keysResult, planResult) = await (keys, plan)
+        guard generation == appState.installationGeneration else { return }
+        if keysResult.succeeded, let parsed = SetupTaskCatalog.credentials(fromKeysList: keysResult.output) {
+            statusCredentials = parsed
+        } else {
+            statusCredentials = .init(error: "keys list --json failed")
+        }
+        statusDestinations = planResult.succeeded
+            ? SetupTaskCatalog.destinations(fromObservabilityList: planResult.output) : nil
+    }
+
+    private func statusColor(_ status: SetupTaskStatus) -> Color {
+        switch status.state {
+        case .ok: Cisco.green
+        case .attention: Cisco.orange
+        case .off, .notApplicable: .secondary
+        }
+    }
+
+    /// The task's Status cell, with what needs fixing (and the command that
+    /// fixes it) as its tooltip — the TUI's Status column and task detail.
+    @ViewBuilder
+    private func statusBadge(_ id: String, inputs: SetupTaskCatalog.Inputs) -> some View {
+        if let status = SetupTaskCatalog.status(for: id, inputs) {
+            let problems = SetupTaskCatalog.problems(for: id, inputs)
+            Text(status.label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(statusColor(status))
+                .lineLimit(1)
+                .help(problems.isEmpty ? status.label
+                      : problems.map { $0.fix.isEmpty ? "\($0.title): \($0.detail)" : "\($0.title): \($0.detail) Fix: \($0.fix)" }
+                        .joined(separator: "\n"))
+                .accessibilityLabel("Status: \(status.label)")
+        }
+    }
 
     /// Presentation grouping for the setup wizards. Layout only: the wizard
     /// catalog is TUIWizards.all, and any wizard not named here lands in
@@ -140,7 +216,7 @@ struct SetupView: View {
         return groups
     }
 
-    private func wizardTile(_ wizard: WizardDefinition) -> some View {
+    private func wizardTile(_ wizard: WizardDefinition, inputs: SetupTaskCatalog.Inputs) -> some View {
         Button {
             activeWizard = wizard
         } label: {
@@ -152,6 +228,8 @@ struct SetupView: View {
                     Text(wizard.title).font(.headline)
                     Spacer()
                 }
+                // The Status column of the TUI's task list.
+                statusBadge(wizard.id, inputs: inputs)
                 Text(wizard.blurb)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -159,7 +237,7 @@ struct SetupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(12)
-            .frame(height: 92)
+            .frame(height: 108)
             .background(Cisco.surfacePanel, in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
@@ -167,7 +245,8 @@ struct SetupView: View {
     }
 
     var body: some View {
-        ScrollView {
+        let inputs = statusInputs
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let reason = appState.installationReadOnlyReason {
                     Label(reason, systemImage: "lock.shield")
@@ -193,7 +272,7 @@ struct SetupView: View {
                         }
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 12)], spacing: 12) {
                             ForEach(group.wizards) { wizard in
-                                wizardTile(wizard)
+                                wizardTile(wizard, inputs: inputs)
                             }
                         }
                     }
@@ -204,14 +283,18 @@ struct SetupView: View {
                             .accessibilityAddTraits(.isHeader)
                         HStack {
                             Button("Model Routing, Budgets & Usage") { appState.selectedPanel = .routing }
+                            statusBadge("semantic-routing", inputs: inputs)
                             Button("Guardrail Cascade & Runtime Controls…") { showRuntimeControls = true }
                             Button("Agent Substrate") { appState.selectedPanel = .substrate }
                         }
                         .disabled(!Runtime1010Features.supported(appState.installedRuntimeVersion))
-                        Button { showRedactionPolicy = true } label: {
-                            Label("Redaction Policy — inspect profiles, buckets, destinations, and routes", systemImage: "eye.slash")
+                        HStack {
+                            Button { showRedactionPolicy = true } label: {
+                                Label("Redaction Policy — inspect profiles, buckets, destinations, and routes", systemImage: "eye.slash")
+                            }
+                            .disabled(appState.runtimeSetupCommands?.contains("redaction") != true)
+                            statusBadge("redaction", inputs: inputs)
                         }
-                        .disabled(appState.runtimeSetupCommands?.contains("redaction") != true)
                     }
                 }
 
@@ -227,6 +310,14 @@ struct SetupView: View {
             .padding(16)
         }
         .searchable(text: $wizardSearch, prompt: "Search setup areas")
+        .task { await loadTaskStatusProbes() }
+        .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in
+            Task { await loadTaskStatusProbes() }
+        }
+        // A finished wizard changes what the probes report.
+        .onChange(of: appState.configDiskGeneration) { _, _ in
+            Task { await loadTaskStatusProbes() }
+        }
         .sheet(item: $activeWizard) { wizard in
             WizardSheet(wizard: wizard)
                 .environment(appState)
@@ -256,7 +347,15 @@ struct WizardSheet: View {
     @State private var seededValues: [String: String] = [:]
     /// What `sandbox doctor` said about this machine while the Sandbox form
     /// is open (the TUI's machine line under Install OpenShell).
-    @State private var sandboxMachineNote = "Checking this machine… (defenseclaw sandbox doctor)"
+    @State private var sandboxMachine: TUIWizards.SandboxMachineCheck?
+    @State private var sandboxMachineCheckFailed = false
+    /// One line per backend of `sandbox backends --json` (runtime 1.0.12+);
+    /// empty when it did not answer.
+    @State private var sandboxBackendLines: [String] = []
+    /// The existing destinations or webhooks the Name row offers (the TUI's
+    /// `E` list editors); empty until the listing answers.
+    @State private var listedResourceNames: [String] = []
+    @State private var modelCatalog = LLMModelCatalog()
     @State private var revealedSecrets: Set<String> = []
     @State private var phase: Phase = .form
     @State private var output = ""
@@ -278,19 +377,26 @@ struct WizardSheet: View {
         TUIWizards.fields(of: wizard, runtimeMajor: TUIWizards.runtimeMajor(appState.installedRuntimeVersion))
     }
 
-    private var visibleFields: [WizardField] {
-        effectiveFields.filter { field in
-            matches(field.visibleWhen)
-                && matches(field.visibleWhen2)
-                && matches(field.visibleWhen3)
-        }
+    /// setup_catalog.task_problems: the readiness checks this task owns that
+    /// need attention, from config.yaml and gateway reachability.
+    private var taskProblems: [SetupReadinessProblem] {
+        let config = appState.config
+        let single = config.activeConnector
+        return SetupTaskCatalog.problems(for: wizard.id, .init(
+            raw: config.raw,
+            activeConnectors: config.connectors.isEmpty ? (single.isEmpty ? [] : [single]) : config.connectors,
+            gatewayReachable: appState.gatewayReachable
+        ))
     }
 
-    private func matches(_ condition: (key: String, equals: [String])?) -> Bool {
-        guard let condition else { return true }
-        let current = values[condition.key] ?? ""
-        if condition.equals == ["*nonempty*"] { return !current.isEmpty }
-        return condition.equals.contains(current)
+    /// The form's values plus the wizard's derived visibility drivers.
+    private var resolvedValues: [String: String] {
+        TUIWizards.resolvedValues(of: wizard, values: values)
+    }
+
+    private var visibleFields: [WizardField] {
+        let resolved = resolvedValues
+        return effectiveFields.filter { TUIWizards.isVisible($0, values: resolved) }
     }
 
     /// tui/panels/setup.py apply_sandbox_machine_check: read `sandbox doctor
@@ -304,23 +410,92 @@ struct WizardSheet: View {
                 title: "Sandbox machine check", arguments: ["sandbox", "doctor", "--json"],
                 mutation: false, category: "info", origin: "Setup"
             )
-            guard phase == .form, let check = TUIWizards.sandboxMachineCheck(from: result.output) else {
-                sandboxMachineNote = "Could not check this machine; yes installs OpenShell with Homebrew."
+            guard phase == .form else { return }
+            guard let check = TUIWizards.sandboxMachineCheck(from: result.output) else {
+                sandboxMachineCheckFailed = true
                 return
             }
-            let release = check.release.isEmpty ? "OpenShell" : "OpenShell \(check.release)"
-            if check.openshellNeeded {
-                if values["install-openshell"] == seededValues["install-openshell"] {
-                    values["install-openshell"] = "yes"
-                    seededValues["install-openshell"] = "yes"
-                }
-                sandboxMachineNote = "OpenShell is missing: yes installs \(release) with Homebrew."
-            } else if check.openshellUpgrade {
-                sandboxMachineNote = "OpenShell works; yes upgrades it in place to \(release) (Homebrew), only while no MicroVM sandbox runs, and restarts the gateway."
-            } else {
-                sandboxMachineNote = "OpenShell is installed; setup configures it. Yes would reinstall it with Homebrew."
+            sandboxMachine = check
+            if check.openshellNeeded, values["install-openshell"] == seededValues["install-openshell"] {
+                values["install-openshell"] = "yes"
+                seededValues["install-openshell"] = "yes"
             }
+            // A gateway no Homebrew service runs keeps the telemetry setting
+            // of the environment it was started with: not asked, never sent.
+            values["openshell-unmanaged"] = check.unmanaged ? "yes" : "no"
+            seededValues["openshell-unmanaged"] = values["openshell-unmanaged"]
+            await loadSandboxBackends()
         }
+    }
+
+    /// tui/sandbox_panel.py probe_sandbox_machine: `sandbox backends --json`
+    /// (the backends' own version commands only: no daemon, network or
+    /// container) for the form's read-only Backends row. The command is new
+    /// in runtime 1.0.12, so an older or unknown runtime is not asked.
+    private func loadSandboxBackends() async {
+        guard let version = appState.installedRuntimeVersion,
+              SandboxConfigKeys.runtimeUsesSandboxNamespace(version) else { return }
+        let result = await appState.runCommand(
+            title: "Sandbox backends", arguments: ["sandbox", "backends", "--json"],
+            mutation: false, category: "info", origin: "Setup"
+        )
+        guard phase == .form, result.succeeded else { return }
+        sandboxBackendLines = SandboxBackend.setupLines(report: RuntimeFeatureJSON.object(result.output))
+    }
+
+    /// tui/screens/setup_resource_editor.py: enable / disable / remove / test
+    /// act on a destination or webhook that exists, so the form lists them
+    /// (`setup observability list --json` / `setup webhook list --json`,
+    /// read-only) instead of asking for the name from memory.
+    private func loadListedResources() {
+        guard let arguments = TUIWizards.resourceListArguments(wizardID: wizard.id, values: values) else { return }
+        Task {
+            let result = await appState.runCommand(
+                title: wizard.id == "webhooks" ? "List webhooks" : "List observability destinations",
+                arguments: arguments, mutation: false, category: "info", origin: "Setup"
+            )
+            guard phase == .form else { return }
+            listedResourceNames = result.succeeded
+                ? TUIWizards.listedResourceNames(fromListJSON: result.output, pattern: TUIWizards.resourceNamePattern(wizardID: wizard.id))
+                : []
+        }
+    }
+
+    /// Whether the Name row picks from the listing: an action on an existing
+    /// entry, with a listing to pick from.
+    private func picksListedResource(_ field: WizardField) -> Bool {
+        field.key == "name" && !listedResourceNames.isEmpty
+            && TUIWizards.resourceListArguments(wizardID: wizard.id, values: values) != nil
+            && (values["action"] ?? "add") != "add"
+    }
+
+    /// The read-only rows of the Sandbox form (setup.py sandbox_wizard_fields
+    /// "Backends", "This machine" and, on a Mac, "Compute Driver").
+    @ViewBuilder
+    private var sandboxMachineRows: some View {
+        if !sandboxBackendLines.isEmpty {
+            LabeledContent("Backends") {
+                Text(sandboxBackendLines.joined(separator: "\n"))
+                    .font(.caption)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+            }
+            Text("What defenseclaw sandbox backends lists (read-only).").font(.caption2).foregroundStyle(.secondary)
+        }
+        LabeledContent("This machine") {
+            Text(TUIWizards.sandboxMachineLine(sandboxMachine, failed: sandboxMachineCheckFailed))
+                .font(.caption)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        LabeledContent("Compute driver") {
+            Text(TUIWizards.sandboxComputeDriverValue).font(.caption)
+        }
+        Text(TUIWizards.sandboxComputeDriverHint(
+            microvmStarts: sandboxMachine?.microvmStarts ?? false, unmanaged: sandboxMachine?.unmanaged ?? false
+        ))
+        .font(.caption2)
+        .foregroundStyle(.secondary)
     }
 
     /// The exact CLI invocation, shown verbatim in review (parity requirement);
@@ -330,6 +505,9 @@ struct WizardSheet: View {
     }
 
     private func buildCommands(maskSecrets: Bool) -> [[String]] {
+        if let baselineBuilder = wizard.baselineCommandBuilder {
+            return baselineBuilder(values, seededValues)
+        }
         if let commandBuilder = wizard.commandBuilder {
             return commandBuilder(values, maskSecrets)
         }
@@ -369,6 +547,25 @@ struct WizardSheet: View {
         values["mode"] = ["observe", "action"].contains(mode) ? mode : "observe"
     }
 
+    /// The current values of the wizard's dependent-field drivers ("" when
+    /// it has none), observed so a change re-seeds the dependent fields.
+    private var dependentDriverState: String {
+        guard let drivers = wizard.dependentDefaults?.drivers else { return "" }
+        return drivers.map { values[$0] ?? "" }.joined(separator: "\u{1F}")
+    }
+
+    /// tui/panels/setup.py recompute_dependent_fields: re-seed the fields
+    /// that belong to the selected driver (a connector's mode, rule pack,
+    /// block message and approval) from config.yaml. The re-seeded value is
+    /// also the new baseline, so only a later edit emits a flag.
+    private func reseedDependentFields() {
+        guard let dependent = wizard.dependentDefaults else { return }
+        for (key, value) in dependent.seed(appState.config.raw, values) {
+            values[key] = value
+            seededValues[key] = value
+        }
+    }
+
     private var displayCommand: String {
         let commands = buildCommands(maskSecrets: true)
         guard !commands.isEmpty else { return "(no changes selected — nothing to apply)" }
@@ -393,6 +590,18 @@ struct WizardSheet: View {
                     .accessibilityLabel("Close")
             }
             Text(wizard.blurb).font(.caption).foregroundStyle(.secondary)
+            // The task's own readiness checks that need attention, with the
+            // command that fixes each (the TUI task detail).
+            if phase == .form {
+                ForEach(taskProblems, id: \.title) { problem in
+                    Label(problem.fix.isEmpty ? "\(problem.title): \(problem.detail)"
+                          : "\(problem.title): \(problem.detail) Fix: \(problem.fix)",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption2)
+                        .foregroundStyle(Cisco.orange)
+                        .textSelection(.enabled)
+                }
+            }
 
             switch phase {
             case .form: formBody
@@ -401,7 +610,9 @@ struct WizardSheet: View {
             }
         }
         .padding(18)
-        .frame(width: wizard.id == "sandbox" ? 640 : 560, height: wizard.id == "sandbox" ? 640 : 480)
+        // The longer forms (Sandbox, Guardrail, LLM) get a taller sheet.
+        .frame(width: wizard.id == "sandbox" ? 640 : 560,
+               height: wizard.id == "sandbox" ? 640 : (wizard.fields.count > 16 ? 600 : 480))
         .onAppear {
             for field in effectiveFields where values[field.key] == nil {
                 values[field.key] = field.defaultValue
@@ -425,6 +636,13 @@ struct WizardSheet: View {
             seededValues = values
             if wizard.interactiveOnly { phase = .review } // nothing to fill in
             if wizard.id == "sandbox" { checkSandboxMachine() }
+            loadListedResources()
+            loadModelCatalog()
+        }
+        .onChange(of: dependentDriverState) { _, _ in reseedDependentFields() }
+        // Per-connector webhooks are their own list.
+        .onChange(of: wizard.id == "webhooks" ? (values["connector"] ?? "") : "") { old, new in
+            if !old.isEmpty, old != new { loadListedResources() }
         }
         .onChange(of: wizard.id == "connector" ? "\(values["action"] ?? "")/\(values["connector"] ?? "")" : "") { _, driver in
             // TUI rebuilders: a new Connector/Action re-seeds the Guardrail
@@ -443,12 +661,16 @@ struct WizardSheet: View {
         VStack(alignment: .leading) {
             Form {
                 ForEach(visibleFields) { field in
+                    if wizard.id == "sandbox", field.key == "install-openshell" {
+                        sandboxMachineRows
+                    }
                     fieldRow(field)
                     if !field.help.isEmpty {
                         Text(field.help).font(.caption2).foregroundStyle(.secondary)
                     }
                     if wizard.id == "sandbox", field.key == "install-openshell" {
-                        Text(sandboxMachineNote).font(.caption2).foregroundStyle(Cisco.orange)
+                        Text(TUIWizards.sandboxInstallHint(sandboxMachine, failed: sandboxMachineCheckFailed))
+                            .font(.caption2).foregroundStyle(Cisco.orange)
                     }
                 }
             }
@@ -471,6 +693,41 @@ struct WizardSheet: View {
         }
     }
 
+    /// The provider and instance fields that scope a model field carrying
+    /// the TUI's `picker="llm"`: the LLM wizard's Model and the Guardrail
+    /// wizard's judge Model (tui/panels/setup.py).
+    private func modelPickerKeys(_ field: WizardField) -> (provider: String, instance: String)? {
+        switch (wizard.id, field.key) {
+        case ("llm", "model"): ("provider", "instance-name")
+        case ("guardrail", "judge-model"): ("judge-provider", "judge-instance-name")
+        default: nil
+        }
+    }
+
+    /// llm_model_candidates: a custom instance's own models when it lists
+    /// any, else the runtime catalog's ids for the provider.
+    private func modelSuggestions(_ field: WizardField) -> [String] {
+        guard let keys = modelPickerKeys(field) else { return [] }
+        let custom = (appState.config.raw["llm_providers.custom"]?.sequence ?? []).compactMap { entry -> LLMModelCatalog.CustomInstance? in
+            guard let name = entry["name"]?.string else { return nil }
+            return LLMModelCatalog.CustomInstance(
+                name: name, models: entry["available_models"]?.sequence?.compactMap(\.string) ?? []
+            )
+        }
+        return modelCatalog.models(
+            provider: values[keys.provider] ?? "anthropic", instance: values[keys.instance] ?? "", customInstances: custom
+        )
+    }
+
+    /// Read-only: the catalog file inside the installed runtime's wheel.
+    private func loadModelCatalog() {
+        guard wizard.fields.contains(where: { modelPickerKeys($0) != nil }) else { return }
+        let venv = appState.installationContext.venvURL
+        Task {
+            modelCatalog = await Task.detached(priority: .utility) { LLMModelCatalog.load(venv: venv) }.value
+        }
+    }
+
     @ViewBuilder
     private func fieldRow(_ field: WizardField) -> some View {
         let binding = Binding(
@@ -478,6 +735,33 @@ struct WizardSheet: View {
             set: { values[field.key] = $0 }
         )
         switch field.kind {
+        case .text where picksListedResource(field):
+            // The current value stays selectable even when the listing
+            // does not name it (validation still applies).
+            let current = values[field.key] ?? ""
+            Picker(field.label, selection: binding) {
+                Text("Choose…").tag("")
+                if !current.isEmpty, !listedResourceNames.contains(current) { Text(current).tag(current) }
+                ForEach(listedResourceNames, id: \.self) { Text($0).tag($0) }
+            }
+        case .text(let placeholder) where !modelSuggestions(field).isEmpty:
+            // The TUI's model picker (screens/model_picker.py): the
+            // runtime's curated ids for the chosen provider, with free text
+            // still accepted.
+            HStack {
+                TextField(field.label, text: binding, prompt: Text(placeholder))
+                Menu {
+                    ForEach(modelSuggestions(field), id: \.self) { model in
+                        Button(model) { values[field.key] = model }
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Models the installed runtime suggests for this provider. Any model id can be typed.")
+                .accessibilityLabel("Suggested models")
+            }
         case .text(let placeholder):
             TextField(field.label, text: binding, prompt: Text(placeholder))
         case .secure(let placeholder):
@@ -504,7 +788,8 @@ struct WizardSheet: View {
             // The entry comes from the value the form opened on (the TUI
             // builds its choices once), so it survives browsing the catalog.
             let opened = seededValues[field.key] ?? values[field.key] ?? ""
-            let choices = opened.isEmpty || options.contains(opened) ? options : [opened] + options
+            let offered = TUIWizards.choiceOptions(wizardID: wizard.id, fieldKey: field.key, options: options, values: values)
+            let choices = opened.isEmpty || offered.contains(opened) ? offered : [opened] + offered
             Picker(field.label, selection: binding) {
                 ForEach(choices, id: \.self) { Text($0).tag($0) }
             }
@@ -706,10 +991,17 @@ struct ConfigEditorView: View {
     @State private var uncatalogued: ConfigEditorSection?
     @State private var catalogSource = "loading…"
     @State private var fieldSearch = ""
+    /// Password rows that hold a value on disk (never the value itself), and
+    /// the ones the operator asked to clear on the next save.
+    @State private var storedSecrets: Set<String> = []
+    @State private var clearedSecrets: Set<String> = []
 
     private var sections: [ConfigEditorSection] {
         var all = dynamicSections
-            ?? ConfigEditorCatalog.sections(activeConnectors: appState.activeConnectorNames, config: appState.config.raw)
+            ?? ConfigEditorCatalog.sections(
+                activeConnectors: appState.activeConnectorNames, config: appState.config.raw,
+                runtimeVersion: appState.installedRuntimeVersion
+            )
         if let uncatalogued { all.append(uncatalogued) }
         return all
     }
@@ -733,6 +1025,11 @@ struct ConfigEditorView: View {
     /// Every changed key across all sections, in catalog order.
     private var diffEntries: [ConfigDiffEntry] {
         sections.flatMap(\.fields).compactMap { field in
+            // A stored inline secret cleared on purpose: saved as "" (the
+            // TUI's ctrl+u on a password row).
+            if field.kind == .password, (edited[field.key] ?? "").isEmpty, clearedSecrets.contains(field.key) {
+                return ConfigDiffEntry(key: field.key, before: "", after: "", secret: true, clearsSecret: true)
+            }
             guard field.interactive, let after = edited[field.key],
                   after != (original[field.key] ?? "") else { return nil }
             return ConfigDiffEntry(
@@ -858,7 +1155,7 @@ struct ConfigEditorView: View {
                         .foregroundStyle(Cisco.orange)
                 }
                 Spacer()
-                Button("Revert") { edited = [:]; diskChangedKeys = []; status = nil }
+                Button("Revert") { edited = [:]; clearedSecrets = []; diskChangedKeys = []; status = nil }
                     .disabled(diffEntries.isEmpty)
                 Button("Review \(diffEntries.count) Change\(diffEntries.count == 1 ? "" : "s")…") {
                     showDiff = true
@@ -899,8 +1196,10 @@ struct ConfigEditorView: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(section.fields) { field in
-                            fieldRow(field)
+                        ForEach(Array(section.fields.enumerated()), id: \.element.id) { index, field in
+                            // A run of read-only rows with one reason says it once.
+                            fieldRow(field, repeatsHint: index > 0 && section.fields[index - 1].kind == .header
+                                     && section.fields[index - 1].hint == field.hint)
                         }
                     }
                     .padding(.trailing, 8)
@@ -913,7 +1212,7 @@ struct ConfigEditorView: View {
     }
 
     @ViewBuilder
-    private func fieldRow(_ field: ConfigEditorField) -> some View {
+    private func fieldRow(_ field: ConfigEditorField, repeatsHint: Bool = false) -> some View {
         if field.kind == .header {
             HStack {
                 Text(field.label)
@@ -927,6 +1226,16 @@ struct ConfigEditorView: View {
                 Spacer()
             }
             .padding(.top, 6)
+            .help(field.hint)
+            // A read-only row says why (an administrator's lock names the
+            // policy; an unmodelled key says where to edit it) — the TUI's
+            // focused-row hint.
+            if !field.key.isEmpty, !field.hint.isEmpty, !repeatsHint {
+                Text(field.hint)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(field.label)
@@ -978,13 +1287,29 @@ struct ConfigEditorView: View {
             .labelsHidden()
             .frame(maxWidth: 260, alignment: .leading)
         case .password:
-            SecureField("(unchanged)", text: Binding(
-                get: { edited[field.key] ?? "" },
-                set: { edited[field.key] = $0 }
-            ))
+            let clearing = clearedSecrets.contains(field.key) && (edited[field.key] ?? "").isEmpty
+            SecureField(clearing ? "(will be cleared)" : (storedSecrets.contains(field.key) ? "(stored — unchanged)" : "(not set)"),
+                        text: Binding(
+                            get: { edited[field.key] ?? "" },
+                            set: { edited[field.key] = $0 }
+                        ))
             .textFieldStyle(.roundedBorder)
             .frame(maxWidth: 260)
             .help("Value is write-only here; the stored secret is never displayed.")
+            // apply_config_field writes "" for a cleared row, which removes
+            // the inline value; the env var named beside it then applies.
+            if storedSecrets.contains(field.key) {
+                Button(clearing ? "Keep" : "Clear") {
+                    if clearing {
+                        clearedSecrets.remove(field.key)
+                    } else {
+                        edited[field.key] = nil
+                        clearedSecrets.insert(field.key)
+                    }
+                }
+                .controlSize(.small)
+                .help(clearing ? "Keep the stored value" : "Remove the stored inline value on the next save")
+            }
         default:
             TextField("", text: Binding(
                 get: { currentValue(field.key) },
@@ -1011,6 +1336,7 @@ struct ConfigEditorView: View {
 
     private func sectionHasEdits(_ section: ConfigEditorSection) -> Bool {
         section.fields.contains { field in
+            if field.kind == .password, clearedSecrets.contains(field.key) { return true }
             guard field.interactive, let after = edited[field.key] else { return false }
             return after != (original[field.key] ?? "")
         }
@@ -1029,6 +1355,7 @@ struct ConfigEditorView: View {
             let cfg = await appState.configStore.reload()
             guard installationGeneration == appState.installationGeneration else { return }
             var values: [String: String] = [:]
+            var stored: Set<String> = []
             var active: [ConfigEditorSection]
             let freshDynamicSections: [ConfigEditorSection]?
             let freshCatalogSource: String
@@ -1039,17 +1366,28 @@ struct ConfigEditorView: View {
                 guard installationGeneration == appState.installationGeneration else { return }
                 freshDynamicSections = dynamic.sections
                 values = dynamic.values
+                stored = dynamic.storedSecrets
                 active = dynamic.sections
                 let version = appState.installedRuntimeVersion.map { " \($0)" } ?? ""
                 freshCatalogSource = "runtime catalog\(version) · \(dynamic.sections.count) sections"
             } else {
                 guard installationGeneration == appState.installationGeneration else { return }
                 freshDynamicSections = nil
-                active = ConfigEditorCatalog.sections(activeConnectors: appState.activeConnectorNames, config: appState.config.raw)
+                active = ConfigEditorCatalog.sections(
+                    activeConnectors: appState.activeConnectorNames, config: appState.config.raw,
+                    runtimeVersion: appState.installedRuntimeVersion
+                )
                 freshCatalogSource = "built-in catalog (runtime dump unavailable)"
                 for field in active.flatMap(\.fields) where !field.key.isEmpty {
-                    if field.kind == .password { continue }
-                    values[field.key] = Self.displayValue(cfg.raw[field.key])
+                    if field.kind == .password {
+                        // Only whether a value is stored; never the value.
+                        if cfg.raw.catalogValue(field.key)?.string != nil { stored.insert(field.key) }
+                        continue
+                    }
+                    // A sandbox key is read from the block this file's
+                    // config_version keeps it in, whichever name the
+                    // catalog gives it.
+                    values[field.key] = Self.displayValue(cfg.raw.catalogValue(field.key))
                 }
             }
             let known = Set(active.flatMap(\.fields).map(\.key).filter { !$0.isEmpty })
@@ -1073,6 +1411,8 @@ struct ConfigEditorView: View {
             original = values
             edited = rebased.edited
             diskChangedKeys = rebased.diskChanged
+            storedSecrets = stored
+            clearedSecrets.formIntersection(stored)
             if !edited.isEmpty, status != nil { status = nil }
         }
     }
@@ -1094,21 +1434,8 @@ struct ConfigEditorView: View {
         }
     }
 
-    /// The TUI's exact save path: apply every changed key through the
-    /// installed runtime's own `apply_config_field` (typed coercion, CSV
-    /// lists, tristates, judge hook-connector list surgery) and `cfg.save()`.
-    /// Changes travel as JSON on stdin — secrets never touch argv.
-    private static let applyScript = """
-    import json, sys
-    from defenseclaw import config as dc_config
-    from defenseclaw.tui.services.setup_state import apply_config_field
-    changes = json.load(sys.stdin)
-    cfg = dc_config.load()
-    for key, value in changes.items():
-        apply_config_field(cfg, key, str(value))
-    cfg.save()
-    print(f"applied {len(changes)} change(s) to config.yaml")
-    """
+    // The save itself is ConfigEditorSave.script (ConfigEditorDefinitions):
+    // the TUI's _save_setup_config run in the runtime's interpreter.
 
     private var runtimePython: String {
         appState.installationContext.runtimePythonURL.path
@@ -1125,9 +1452,9 @@ struct ConfigEditorView: View {
         }
         saving = true
         let queuesRestart = saveQueuesRestart
+        let secureClient = OperatorAssetLists.read(raw: appState.config.raw).secureClient
         let payload = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.after) })
-        guard let json = try? JSONSerialization.data(withJSONObject: payload),
-              let stdin = String(data: json, encoding: .utf8) else {
+        guard let stdin = ConfigEditorSave.payload(payload) else {
             saving = false
             showDiff = false
             status = "Could not encode the pending changes."
@@ -1138,22 +1465,36 @@ struct ConfigEditorView: View {
             let result = await appState.runCommand(
                 title: "Save \(entries.count) config change\(entries.count == 1 ? "" : "s")",
                 binary: runtimePython,
-                arguments: ["-c", Self.applyScript],
+                arguments: ["-c", ConfigEditorSave.script],
                 standardInput: stdin,
                 category: "setup",
                 origin: "Config editor",
-                successEffects: [queuesRestart ? "config.yaml updated; gateway restart queued"
-                                               : "config.yaml updated; the gateway applies the new generation"],
+                successEffects: ["config.yaml updated through the runtime's config writer"],
                 refreshOnSuccess: true
             )
             saving = false
             showDiff = false
             if result.succeeded {
-                status = "Saved \(entries.count) change\(entries.count == 1 ? "" : "s")" + (queuesRestart ? "; restart queued." : ".")
+                // The runtime names the saved keys the gateway reads only at
+                // start (WriteResult.restart_required); the app's own list
+                // decides only when it did not answer.
+                let outcome = ConfigEditorSave.outcome(from: result.output)
+                let restart = ConfigEditorSave.queuesRestart(
+                    outcome: outcome, secureClient: secureClient, predicted: queuesRestart
+                )
+                status = "Saved \(entries.count) change\(entries.count == 1 ? "" : "s")"
+                    + (restart ? "; restart queued." : "; the gateway applies them without a restart.")
+                    + (outcome?.auditRecorded == false ? " The audit event was not recorded (is the gateway running?)." : "")
                 statusOK = true
-                restartQueued = queuesRestart
+                restartQueued = restart
+                clearedSecrets = []
                 appState.reloadConfig()
                 loadCatalog()
+            } else if let refusal = ConfigEditorSave.refusal(from: result.output) {
+                // Refused before anything was applied: a key this runtime
+                // does not model, or a config.yaml that no longer parses.
+                status = "Config \(refusal). No changes were written."
+                statusOK = false
             } else {
                 // cfg.save() runs after all applies, so a failure means
                 // nothing was written.
@@ -1206,7 +1547,7 @@ private struct ConfigDiffSheet: View {
                                 Text("before: \(entry.secret ? "••••••" : displayTruncated(entry.before))")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
-                                Text("after:  \(entry.secret ? "••••••" : displayTruncated(entry.after))")
+                                Text("after:  \(entry.clearsSecret ? "(cleared)" : (entry.secret ? "••••••" : displayTruncated(entry.after)))")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(Cisco.green)
                             }

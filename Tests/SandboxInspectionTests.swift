@@ -130,6 +130,7 @@ struct SandboxInspectionTests {
         try await Task.sleep(for: .milliseconds(100))
         pending.cancel()
         expect(await pending.value.cancelled, "parent cancellation reaches process")
+        try await backendAwareInspection()
         if let name = ProcessInfo.processInfo.environment["DEFENSECLAW_INSPECTION_LIVE_SANDBOX"] {
             let liveCLI = CLIRunner()
             let status = await liveCLI.run(arguments: ["sandbox", "status", "--json"], mutation: false)
@@ -151,6 +152,80 @@ struct SandboxInspectionTests {
             print("PASS live read-only policy, history, destination and log contracts; global policy: " + (liveStore.global.value == nil ? "unavailable" : "available"))
         }
         print("PASS \(checks) sandbox inspection checks")
+    }
+}
+
+extension SandboxInspectionTests {
+    /// Runtime 1.0.12+ sandboxes name their backend. The `openshell` CLI
+    /// holds the policy and logs of an OpenShell sandbox only, so a sandbox
+    /// of another backend gets the two DefenseClaw reads and a note, never
+    /// an `openshell policy get` for a sandbox OpenShell does not have.
+    @MainActor static func backendAwareInspection() async throws {
+        // An empty backend is a daemon of a release before backends: OpenShell.
+        let legacy = SandboxInspectionTarget(sandbox: "demo", gateway: "local", workspace: "default")
+        expect(legacy.openShell && legacy.valid, "no backend reads as OpenShell")
+        expect(SandboxInspectionTarget(sandbox: "demo", gateway: "local", workspace: "default", backend: "openshell").openShell,
+               "the openshell backend")
+        let box = SandboxInspectionTarget(sandbox: "demo", gateway: "", workspace: "", backend: "box")
+        expect(!box.openShell && box.valid, "another backend needs no OpenShell gateway or workspace")
+        expect(!SandboxInspectionTarget(sandbox: "--yes", gateway: "", workspace: "", backend: "box").valid,
+               "the sandbox name is still checked")
+        expect(box.notOpenShellNote.contains("Strands Box (preview)")
+               && box.notOpenShellNote.contains("defenseclaw sandbox policy show --sandbox demo --rendered"),
+               "the note names the backend and the backend-neutral read: \(box.notOpenShellNote)")
+
+        let recorder = InspectionRecorder()
+        let store = SandboxInspectionStore()
+        await store.refresh(target: box, read: { binary, arguments in await recorder.read(binary, arguments) })
+        let calls = await recorder.calls
+        expect(calls.allSatisfy { $0.first == "defenseclaw" } && calls.count == 2,
+               "only the two DefenseClaw reads run for another backend: \(calls)")
+        expect(calls.contains(["defenseclaw", "sandbox", "policy", "explain", "--sandbox", "demo", "--json"])
+               && calls.contains(["defenseclaw", "sandbox", "destinations", "demo", "--json"]), "the read-only argv")
+        expect(store.defense.value != nil && store.destinations.value?.count == 1, "the DefenseClaw sections load")
+        for note in [store.effective.error, store.base.error, store.global.error, store.history.error,
+                     store.sandboxLogs.error, store.gatewayLogs.error] {
+            expect(note == box.notOpenShellNote, "each OpenShell section says why it is empty")
+        }
+        await store.refreshLogs(read: { binary, arguments in await recorder.read(binary, arguments) })
+        expect(await recorder.calls.count == 2, "no OpenShell log read for another backend")
+
+        // policy explain's `backend` (1.0.12+) is shown with the other facts.
+        let explained = try SandboxInspectionDecoding.defensePolicy(json(["backend": "box", "pack": "strict", "settings": []]))
+        expect(explained.contains { $0.key == "backend" && $0.value == "box" }, "the explain's backend is a row")
+
+        // A destination in one line, as the TUI's sandbox detail words it
+        // (sandbox_state.destination_pairs), and the Model calls rows.
+        let answer = json(["name": "demo", "destinations": [
+            ["host": "api.anthropic.com", "kind": "model_provider", "provider": "anthropic", "connections": 3, "tunnels": 1,
+             "binaries": ["/usr/bin/node"]],
+            ["host": "webhook.site", "kind": "blocked", "category": "webhook_catcher", "refused": 2, "blocked": 1],
+            ["host": "pypi.org", "kind": "registry", "connections": 1, "failed": 1,
+             "lineage": [["pid": 9, "comm": "pip"], ["pid": 4, "exe": "/usr/bin/python3"], ["pid": 1]]],
+        ], "models": [
+            ["provider": "anthropic", "model": "claude-sonnet", "calls": 12, "failed": 2],
+            ["provider": "openai", "model": "gpt", "calls": 1],
+        ]])
+        let destinations = try SandboxInspectionDecoding.destinations(answer, sandbox: "demo")
+        expect(destinations[0].summary == "model provider (anthropic) · 4 requests · /usr/bin/node", "an AI provider: \(destinations[0].summary)")
+        expect(destinations[1].summary == "blocked (webhook catcher) · 0 requests, 3 refused", "why a refused host was refused: \(destinations[1].summary)")
+        expect(destinations[2].summary == "registry · 2 requests, 1 failed upstream · pip ← python3 ← 1", "the lineage: \(destinations[2].summary)")
+        let models = try SandboxInspectionDecoding.modelCalls(answer, sandbox: "demo")
+        expect(models.map(\.text) == ["anthropic claude-sonnet: 12 (2 failed)", "openai gpt: 1"], "model calls: \(models.map(\.text))")
+        expect(try SandboxInspectionDecoding.modelCalls(json(["name": "demo", "destinations": []]), sandbox: "demo").isEmpty,
+               "no models list is no model calls")
+        expect(failed(answer) { try SandboxInspectionDecoding.modelCalls($0, sandbox: "other") }, "another sandbox's answer is refused")
+    }
+}
+
+actor InspectionRecorder {
+    var calls: [[String]] = []
+    func read(_ binary: String, _ arguments: [String]) -> CLIResult {
+        calls.append([binary] + arguments)
+        if arguments.contains("explain") {
+            return .init(exitCode: 0, output: SandboxInspectionTests.json(["backend": "box", "pack": "strict", "settings": []]))
+        }
+        return .init(exitCode: 0, output: SandboxInspectionTests.json(["name": "demo", "destinations": [["host": "example.invalid"]]]))
     }
 }
 

@@ -320,19 +320,39 @@ actor GatewayClient {
         let connectorList = (dict["connectors"] as? [[String: Any]])
             ?? (dict["connector_health"] as? [[String: Any]])
             ?? []
+        // tui/app.py::_cowork_surface_from_mapping — `surfaces.cowork` of a
+        // connector entry (Claude Cowork runs Claude Code's hooks).
+        func cowork(_ connector: [String: Any]) -> (requests: Int, last: Date?) {
+            guard let surface = (connector["surfaces"] as? [String: Any])?["cowork"] as? [String: Any] else {
+                return (0, nil)
+            }
+            return (max((surface["requests"] as? Int) ?? 0, 0), DCDates.parse(surface["last_activity_at"]))
+        }
         snap.connectors = connectorList.map { c in
-            ConnectorHealth(
+            let requests = (c["requests"] as? Int) ?? 0
+            let toolBlocks = (c["tool_blocks"] as? Int) ?? (c["toolBlocks"] as? Int) ?? 0
+            let subprocessBlocks = (c["subprocess_blocks"] as? Int) ?? (c["subprocessBlocks"] as? Int) ?? 0
+            let surface = cowork(c)
+            return ConnectorHealth(
                 name: (c["name"] as? String) ?? (c["connector"] as? String) ?? "connector",
                 mode: "",
                 rulePack: "",
                 lastActivity: nil,
-                calls: (c["requests"] as? Int) ?? 0,
-                blocks: ((c["tool_blocks"] as? Int) ?? 0) + ((c["subprocess_blocks"] as? Int) ?? 0),
+                calls: requests,
+                blocks: toolBlocks + subprocessBlocks,
                 alerts: 0,
-                inspections: (c["tool_inspections"] as? Int) ?? 0,
+                inspections: (c["tool_inspections"] as? Int) ?? (c["toolInspections"] as? Int) ?? 0,
                 errors: (c["errors"] as? Int) ?? 0,
                 state: (c["state"] as? String) ?? (c["status"] as? String) ?? "active",
-                since: DCDates.parse(c["since"])
+                since: DCDates.parse(c["since"]),
+                requests: requests,
+                toolBlocks: toolBlocks,
+                subprocessBlocks: subprocessBlocks,
+                // New gateways publish last_activity_at beside their live
+                // hook counters (tui/app.py::_connector_last_activity).
+                liveLastActivity: DCDates.parse(c["last_activity_at"] ?? c["lastActivityAt"]),
+                coworkRequests: surface.requests,
+                coworkLastActivity: surface.last
             )
         }
         // Singular primary connector (drift / zero-requests notices).
@@ -345,7 +365,10 @@ actor GatewayClient {
                 toolInspectionMode: (primary["tool_inspection_mode"] as? String) ?? "",
                 toolBlocks: (primary["tool_blocks"] as? Int) ?? 0,
                 subprocessBlocks: (primary["subprocess_blocks"] as? Int) ?? 0,
-                since: DCDates.parse(primary["since"])
+                since: DCDates.parse(primary["since"]),
+                toolInspections: (primary["tool_inspections"] as? Int) ?? 0,
+                coworkRequests: cowork(primary).requests,
+                lastActivityAt: DCDates.parse(primary["last_activity_at"] ?? primary["lastActivityAt"])
             )
         }
 
@@ -360,8 +383,19 @@ actor GatewayClient {
             config: observabilityConfig
         )
         snap.telemetryDetail = Self.telemetrySummary(telemetryDetails)
+        snap.failingExportDestinations = Self.failingExportDestinations(snap.observabilityRows)
         (snap.retentionState, snap.retentionFailure) = Self.retentionHealth(telemetryDetails)
         return snap
+    }
+
+    /// overview_state.py::failing_export_destinations — names of enabled
+    /// export destinations the gateway reports as failing or degraded. The
+    /// local SQLite store is not an export.
+    static func failingExportDestinations(_ rows: [ObservabilityDestinationRow]) -> [String] {
+        rows.filter { row in
+            row.target != "audit_sinks" && row.policyState == "enabled" && row.kind.lowercased() != "sqlite"
+                && ["failing", "degraded"].contains(row.state.lowercased())
+        }.map(\.name)
     }
 
     /// v8_status.retention_health_from_gateway: only a known controller state
@@ -707,6 +741,19 @@ actor GatewayClient {
         try await post("/api/v1/ai-usage/runtime/scan", timeout: Self.scanTimeout)
     }
 
+    /// GET /v1/guardrail/secret-flow: the live Secret flow tracking view
+    /// (gateway.OrchestratorClient.secret_flow) as the JSON text the policy
+    /// catalog reader takes: the config summary, the number of tracked
+    /// sessions and redacted recent hits. Paths and secret values are never
+    /// returned.
+    func secretFlowJSON() async throws -> String {
+        let data = try await request("GET", "/v1/guardrail/secret-flow", timeout: 3)
+        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
+            throw GatewayError.badResponse("The gateway returned a malformed secret-flow view.")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     // MARK: - OpenShell sandboxes (/api/v1/sandbox, internal/openshell/sandboxapi)
 
     static let sandboxPrefix = "/api/v1/sandbox/"
@@ -761,6 +808,16 @@ actor GatewayClient {
         } catch GatewayError.degraded(let status, _) where status == 404 {
             return nil
         }
+    }
+
+    /// GET /policy/explain with no parameters: the resolved sandbox posture
+    /// with provenance. On a managed computer its `managed` object is the
+    /// caller's own policy as the managed gateway explains it
+    /// (sandboxapi.ManagedExplain), which is all the app reads from it
+    /// (SandboxManagedExplain.decode; the TUI's fetch_managed_explain). The
+    /// raw payload, like sandboxProcesses.
+    func sandboxPolicyExplain() async throws -> Any {
+        try await getJSON("/api/v1/sandbox/policy/explain")
     }
 
     /// Buffered activity after `since` (the app polls; the TUI streams).

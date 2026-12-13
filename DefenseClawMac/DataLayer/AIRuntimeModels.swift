@@ -139,6 +139,32 @@ struct AIRuntimeFinding: Identifiable, Sendable, Hashable {
     }
 }
 
+/// Agent runtime visibility (Plane D, runtime 1.0.13): which agent runtimes
+/// the last poll observed (`runtime_visibility` of GET /api/v1/ai-usage/runtime,
+/// sensor.RuntimeVisibility). Only the counts are kept.
+struct AIRuntimeVisibility: Sendable, Hashable {
+    var observed: Int = 0
+    var entered: Int = 0
+    var left: Int = 0
+    var partial: Bool = false
+
+    /// The CLI's coverage line (cmd_agent._render_coverage).
+    var summary: String {
+        "runtime visibility: \(observed) observed, \(entered) newly observed, \(left) left"
+            + (partial ? " (partial coverage)" : "")
+    }
+}
+
+/// The Runtime panel's CLI commands (runtime_state.RuntimePanelModel.command_for).
+enum AIRuntimeCommands {
+    /// Enable the user-level inference and egress planes. The host plane
+    /// (Endpoint Security) stays an explicit opt-in: without
+    /// `--no-enable-host-plane` the CLI keeps an earlier host-plane choice
+    /// (cmd_agent._runtime_host_plane_requested), so one click here could
+    /// turn the privileged plane back on.
+    static let enable = ["agent", "discovery", "runtime", "enable", "--yes", "--no-enable-host-plane"]
+}
+
 /// The runtime-plane snapshot.
 ///
 /// Coverage travels with the findings rather than in a separate call, because
@@ -155,6 +181,21 @@ struct AIRuntimeSnapshot: Sendable {
     var connectionsUnattributed: Int = 0
     var degraded: Bool = false
     var degradedReasons: [String] = []
+    /// Present only when the gateway reports Plane D (runtime 1.0.13+).
+    var runtimeVisibility: AIRuntimeVisibility?
+    /// Host-plane kernel events attributed to AI agents, and those of other
+    /// processes the sensor ignored (`host_plane_observations` / `_gated`).
+    var hostPlaneObservations: Int = 0
+    var hostPlaneGated: Int = 0
+
+    /// True when the one-click Enable Runtime action would change config
+    /// (runtime_state.RuntimePanelModel.needs_enable): the runtime is off, or
+    /// a plane other than the host plane is not running because it is not
+    /// selected.
+    var needsEnable: Bool {
+        if !enabled { return true }
+        return planes.contains { $0.plane != "c" && !$0.running && !$0.isSelected }
+    }
 
     /// Share of observed connections with no attributable owner. On an
     /// unprivileged POSIX host this is how much of the machine's egress cannot
@@ -170,6 +211,10 @@ struct AIRuntimeSnapshot: Sendable {
         if processesSkipped > 0 { parts.append("\(processesSkipped) partial") }
         parts.append("\(connectionsObserved) connections")
         if connectionsUnattributed > 0 { parts.append("\(connectionsUnattributed) unattributed") }
+        // The TUI's Runtime body (app._runtime_body_text): what the host plane saw.
+        if hostPlaneObservations > 0 || hostPlaneGated > 0 {
+            parts.append("\(hostPlaneObservations) kernel events from AI agents (\(hostPlaneGated) from other processes ignored)")
+        }
         return parts.joined(separator: ", ")
     }
 
@@ -223,10 +268,20 @@ enum AIRuntimeDecoding {
         snapshot.processesSkipped = (dict["processes_skipped"] as? Int) ?? 0
         snapshot.connectionsObserved = (dict["connections_observed"] as? Int) ?? 0
         snapshot.connectionsUnattributed = (dict["connections_unattributed"] as? Int) ?? 0
+        snapshot.hostPlaneObservations = max(0, (dict["host_plane_observations"] as? Int) ?? 0)
+        snapshot.hostPlaneGated = max(0, (dict["host_plane_gated"] as? Int) ?? 0)
         snapshot.degraded = (dict["degraded"] as? Bool) ?? false
         snapshot.degradedReasons = (dict["degraded_reasons"] as? [Any])?
             .compactMap { $0 as? String } ?? []
         snapshot.planes = unique(((dict["planes"] as? [Any]) ?? []).compactMap(plane))
+        if let visibility = dict["runtime_visibility"] as? [String: Any] {
+            snapshot.runtimeVisibility = AIRuntimeVisibility(
+                observed: (visibility["observed"] as? [Any])?.count ?? 0,
+                entered: (visibility["entered"] as? [Any])?.count ?? 0,
+                left: (visibility["left"] as? [Any])?.count ?? 0,
+                partial: (visibility["partial"] as? Bool) ?? false
+            )
+        }
         snapshot.findings = unique(((dict["findings"] as? [Any]) ?? [])
             .compactMap(finding)
             .sorted { lhs, rhs in

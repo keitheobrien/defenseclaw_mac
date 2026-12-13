@@ -186,6 +186,9 @@ private struct GeneralSettings: View {
                     }
                     .disabled(macAppActionDisabled || runtimeActionDisabled)
                 }
+                // `defenseclaw rollback`: present only while the runtime
+                // keeps the install the last upgrade replaced.
+                RuntimeRollbackButton()
             }
             Text("The menu bar shield is always available while DefenseClaw is running.")
                 .font(.caption)
@@ -434,6 +437,7 @@ private struct ConnectionSettings: View {
     @State private var configPathOverride = UserDefaults.standard.string(
         forKey: InstallationContext.configPathOverrideKey
     ) ?? ""
+    @State private var uninstallPresented = false
 
     var body: some View {
         Form {
@@ -522,8 +526,19 @@ private struct ConnectionSettings: View {
                 }
                 Button("Reload config.yaml now") { appState.reloadConfig() }
             }
+            // The TUI's Overview `X` chooser.
+            Section("Remove DefenseClaw") {
+                Button("Uninstall DefenseClaw…") { uninstallPresented = true }
+                Text("Preview the plan first. Uninstalling removes the hooks and plugin integration from your agents; deleting data or binaries is a separate, confirmed choice.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $uninstallPresented) {
+            UninstallSheet()
+                .environment(appState)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             administratorServiceStatus = GatewayAdministratorClient.serviceStatusDescription
         }

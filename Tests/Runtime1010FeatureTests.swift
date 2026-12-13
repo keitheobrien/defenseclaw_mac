@@ -40,11 +40,66 @@ import Foundation
         for verb in ["login", "run", "connect", "pull"] {
             precondition(CommandRegistry.all.filter { $0.arguments.starts(with: ["substrate", verb]) }.allSatisfy(\.requiresTerminal))
         }
+        // The TUI's d on an Agent Substrate row: `substrate delete NAME --yes`
+        // (sandbox_panel._substrate_delete). The form's argv ends the options
+        // before the name, and only a name the launcher's list prints
+        // (substrate_state._NAME, or atespace/name) reaches it.
+        let substrate = Runtime1010Features.substrate
+        let delete = substrate.first { $0.id == "substrate-delete" }!
+        precondition(delete.mutation && !delete.terminal, "delete runs recorded, after review")
+        precondition(delete.command(["name": "docs-agent"]) == ["substrate", "delete", "--yes", "--", "docs-agent"])
+        precondition(delete.validation(["name": "docs-agent"]) == nil)
+        precondition(delete.validation(["name": "team-a/docs-agent"]) == nil, "atespace/name disambiguates a shared name")
+        precondition(delete.validation(["name": ""]) != nil, "a name is required")
+        for unsafe in ["--all", "-y", "a b", "a/b/c", "docs;rm", "../x", "name\n--batch=1"] {
+            precondition(delete.validation(["name": unsafe]) != nil, "refused agent name: \(unsafe)")
+        }
+        for id in ["substrate-connect", "substrate-pull"] {
+            let action = substrate.first { $0.id == id }!
+            precondition(action.terminal && action.validation(["name": "--help"]) != nil, "\(id) refuses a flag as a name")
+            precondition(action.validation(["name": "docs-agent"]) == nil)
+        }
+        // The same check does not touch the routing forms' free-text names.
+        precondition(model.validation(values) == nil)
         precondition(RuntimeFeatureJSON.object("not JSON") == nil)
         precondition(RuntimeFeatureJSON.records([NSNull(), ["name": "valid"]]).count == 1)
         let status = RuntimeFeatureJSON.object("{\"models\":[{\"alias\":\"fast\",\"provider\":\"openai\",\"model\":\"fixture\",\"locked\":true}],\"effective\":{\"budgets\":[{\"id\":\"daily\",\"limit_usd\":20,\"exceeded\":true}]}}")!
         let rows = RuntimeFeatureJSON.routingRows(status)
         precondition(rows.count == 2 && rows[0].detail.contains("locked") && rows[1].detail.contains("exceeded"))
+        // routing_state._rule_text / _budget_text.
+        let listed = RuntimeFeatureJSON.object(#"{"models":[],"rule_list":[{"id":"eng","match":{"groups":["eng","ops"],"connectors":["codex"]},"allow":["fast","smart"],"default":"fast"},{"id":"only-default","match":{"severity_at_least":"HIGH"},"default":"smart"},{"id":"no","match":{"users":["mallory"]},"action":"deny","message":"no"}],"effective":{"budgets":[{"id":"own","scope":"user","subject":"*","period":"month","limit_usd":20,"percent_used":42.4,"on_exceed":"warn"},{"id":"spent","scope":"user","subject":"*","period":"day","limit_usd":5,"spent_usd":1.5,"on_exceed":"deny"}]}}"#)!
+        let listedRows = RuntimeFeatureJSON.routingRows(listed)
+        precondition(listedRows.map(\.detail) == [
+            "connectors=codex groups=eng,ops → allow fast,smart default fast",
+            "severity_at_least=HIGH → default smart",
+            "users=mallory → deny",
+            "user: * · 42% used / $20.0000 per month · warn",
+            "user: * · $1.5000 used / $5.0000 per day · deny",
+        ], "\(listedRows.map(\.detail))")
+        // routing_state._delete_action: the row's own Remove command.
+        let removals = listedRows.compactMap { RuntimeFeatureJSON.removal(for: $0) }.map { $0.action.command($0.values) }
+        precondition(removals == [["routing", "rules", "remove", "--", "eng"], ["routing", "rules", "remove", "--", "only-default"],
+                                  ["routing", "rules", "remove", "--", "no"], ["routing", "budgets", "remove", "--", "own"],
+                                  ["routing", "budgets", "remove", "--", "spent"]], "\(removals)")
+        precondition(RuntimeFeatureJSON.removal(for: rows[0]).map { $0.action.command($0.values) } == ["routing", "models", "remove", "--", "fast"])
+        // Runtime 1.0.13 long-context price tier (cmd_routing.routing_pricing_show).
+        let priced = RuntimeFeatureJSON.object(#"{"version":"2026-12-01.1","models":[{"provider":"anthropic","model":"sonnet","input_per_mtok":3,"output_per_mtok":15,"long_context":{"above_input_tokens":200000,"input_per_mtok":6,"output_per_mtok":22.5,"cache_read_per_mtok":0.6}},{"provider":"openai","model":"fixture","input_per_mtok":1,"output_per_mtok":2}]}"#)!
+        let prices = RuntimeFeatureJSON.records(priced["models"])
+        let tier = RuntimeFeatureJSON.longContextTier(prices[0])
+        precondition(tier?.title == "Long context (> 200,000 input tokens)", tier?.title ?? "nil")
+        precondition(tier?.rows.map(\.label) == ["Input", "Output", "Cache read"] && tier?.rows.map(\.value) == ["$6.0000", "$22.5000", "$0.6000"],
+                     "only the tier's own optional prices are listed")
+        precondition(RuntimeFeatureJSON.longContextTier(prices[1]) == nil, "a row without a tier shows none")
+        // cmd_routing rules add: severities are LOW..CRITICAL; --deny is a switch.
+        let rule = routing.first { $0.id == "rule-add" }!
+        precondition(rule.fields.first { $0.key == "severity-at-least" }?.choices == ["", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
+        precondition(rule.command(["id": "r", "users": "mallory", "deny": "true", "message": "not allowed"])
+                     == ["routing", "rules", "add", "--users=mallory", "--deny", "--message=not allowed", "--", "r"])
+        precondition(rule.command(["id": "r", "connectors": "codex", "allow": "fast"]) == ["routing", "rules", "add", "--connectors=codex", "--allow=fast", "--", "r"],
+                     "an allow rule never sends --deny")
+        precondition(rule.validation(["id": "r", "users": "mallory", "deny": "true", "allow": "fast"]) != nil)
+        precondition(rule.validation(["id": "r", "users": "mallory", "message": "no"]) != nil)
+        precondition(rule.validation(["id": "r", "users": "mallory", "deny": "true", "message": "no"]) == nil)
         precondition(RuntimeFeatureJSON.cost(nil) == "unknown")
         precondition(RuntimeFeatureJSON.cost(NSNull()) == "unknown")
         precondition(RuntimeFeatureJSON.cost(true) == "unknown")

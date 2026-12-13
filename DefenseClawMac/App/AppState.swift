@@ -174,6 +174,12 @@ final class AppState {
     var installedRuntimeVersion: String?
     var runtimeSetupCommands: Set<String>?
     var runtimeDiscoveryCommands: Set<String>?
+    /// The installed CLI's own root commands (`defenseclaw --help`): the
+    /// first word a command typed into the palette may use (the TUI's
+    /// `_root_click_commands`). nil until the runtime is probed.
+    var runtimeRootCommands: Set<String>?
+    /// In-window results of menu actions (the TUI's toasts), newest last.
+    var toasts: [AppToast] = []
     var runtimeVersionCheckInProgress = false
     var runtimeVersionError: String?
     var runtimeReleaseChecked = false
@@ -238,6 +244,19 @@ final class AppState {
         }
     }
 
+    /// update_notice._disabled: the runtime prints no "newer release" notice
+    /// when config.yaml says `update.check: false`, or on a managed
+    /// deployment, where `upgrade` and `rollback` refuse. The main-window
+    /// banner follows the same two opt-outs. Settings keeps showing the
+    /// published version, because that row answers an explicit check.
+    var runtimeUpdateNoticeSuppressed: Bool {
+        if case .managedReadOnly = installationContext.accessMode { return true }
+        // A file whose sandbox block does not fit its config_version is one
+        // the runtime refuses to read, so its opt-out does not apply either.
+        guard SandboxConfigKeys.versionShapeError(config.raw) == nil else { return false }
+        return config.raw["update.check"]?.bool == false
+    }
+
     var alertLoadError: String?
     /// Bumped each time config.yaml is re-read from disk (a rotation, a
     /// setup command, the TUI editing it): open editors rebase on it.
@@ -247,6 +266,19 @@ final class AppState {
     /// there are and where to read them (GAP-0314).
     var detectionOnlyFindings24h = 0
     @ObservationIgnored private var alertRefreshInProgress = false
+    /// What the alert list was last loaded against
+    /// (AuditStore.alertChangeProbe). The list is the runtime's own
+    /// projection (`defenseclaw alerts --json`); a pulse starts that CLI
+    /// only when a row that could be an alert was written, a disposition was
+    /// recorded, a reload was asked for, or a minute has passed.
+    @ObservationIgnored private var alertLoadedRow: Int?
+    @ObservationIgnored private var alertLoadedDispositions = -1
+    @ObservationIgnored private var alertLoadedAt = Date.distantPast
+    @ObservationIgnored private var alertReloadRequested = true
+    static let alertReloadInterval: TimeInterval = 60
+    /// Persisted hook totals by connector (db.py::connector_hook_event_stats),
+    /// pulse-fed; the last good value is kept while the store is unreadable.
+    var hookCallStats = HookCallStats()
 
     var updateOperationInProgress: Bool {
         func busy(_ state: UpgradeState) -> Bool {
@@ -304,6 +336,11 @@ final class AppState {
 
     // Alerts state
     var unackedAlerts: [AlertRow] = []
+    /// Open CRITICAL / HIGH alerts older than the newest 500 of every
+    /// severity: what the TUI's default Alerts view reads on its own
+    /// (db.py::list_actionable_alert_summaries). Shown by the Actionable,
+    /// Critical and High scopes; never counted in the badge.
+    var actionableLaneAlerts: [AlertRow] = []
     var dismissedIDs: Set<String> = []
     var overviewEnforcementMetrics = OverviewEnforcementMetrics()
     /// Last `alerts acknowledge` failure, surfaced in the popover/panel.
@@ -317,6 +354,9 @@ final class AppState {
     /// Connector filter shared by Alerts/Audit/Logs/Activity ("" = All),
     /// the multi-connector equivalent of the TUI's connector-filter chip.
     var connectorFilter: String = ""
+    /// A Skills/MCPs row asked to be shown in Registries (the TUI's `R`);
+    /// RegistriesView consumes and clears it.
+    var registryEntryFocus: RegistryEntryFocus?
     /// Latest audit-derived per-connector stats (pulse-fed) — the fallback
     /// source for scoped metrics when /health has no row for a connector.
     var connectorStatsCache: [String: AuditStore.ConnectorStats] = [:]
@@ -542,6 +582,7 @@ final class AppState {
         alertLoadError = nil
         runtimeSetupCommands = nil
         runtimeDiscoveryCommands = nil
+        runtimeRootCommands = nil
         runtimeVersionError = nil
         runtimeReleaseChecked = false
         publishedRuntimeVersion = nil
@@ -583,6 +624,13 @@ final class AppState {
         ackError = nil
         scanInFlight = false
         seenAlertHighWater = 0
+        alertLoadedRow = nil
+        actionableLaneAlerts = []
+        alertLoadedDispositions = -1
+        alertLoadedAt = .distantPast
+        alertReloadRequested = true
+        hookCallStats = HookCallStats()
+        detectionOnlyFindings24h = 0
 
         connectorFilter = ""
         connectorStatsCache = [:]
@@ -595,6 +643,8 @@ final class AppState {
         sandboxActionFailed = false
         sandboxActionsInFlight = []
         sandboxActivitySynced = false
+        sandboxManagedExplain = nil
+        sandboxExplainFailedAt = nil
         alertPanelRequest = nil
         auditPresetRequest = nil
         logPanelRequest = nil
@@ -799,6 +849,14 @@ final class AppState {
         }
         await resolveProbePaths(generation: generation) // no-op after the first pulse
         guard installationSnapshotIsCurrent(generation) else { return }
+        // Persisted hook totals come from audit.db, so they are read whether
+        // or not the gateway answers. The store counts each row once and a
+        // pulse reads only the rows written since the last one.
+        let freshHookStats = await activeAudit.hookCallStats()
+        guard installationSnapshotIsCurrent(generation) else { return }
+        if freshHookStats.available { hookCallStats = freshHookStats }
+        let persistedStats = Self.connectorStats(from: hookCallStats)
+        connectorStatsAllTimeCache = persistedStats
         do {
             var snap = try await gateway.health()
             guard installationSnapshotIsCurrent(generation) else { return }
@@ -808,12 +866,14 @@ final class AppState {
                 await bindSelectedInstallation(resolved: selectedInstallationContext())
                 return
             }
-            // Enrich connector rows: mode/rule pack from config, and
-            // audit-derived activity (hook connectors deliver calls
-            // out-of-band, so /health counters can sit at zero).
-            let stats = await activeAudit.connectorStats()
-            guard installationSnapshotIsCurrent(generation) else { return }
-            let allTimeStats = await activeAudit.connectorStatsAllTime()
+            // Enrich connector rows: mode/rule pack from config, and the
+            // persisted audit totals. tui/app.py::_overview_metric_data:
+            // persisted aggregates are the counter source of truth; /health
+            // describes the process since its last restart, and mixing the
+            // two made the numbers jump between incompatible windows. Only a
+            // store that cannot give the totals (an older schema) falls back
+            // to the newest-rows window and the live counters.
+            let stats = hookCallStats.available ? [:] : await activeAudit.connectorStats()
             guard installationSnapshotIsCurrent(generation) else { return }
             let usage = try? await gateway.aiUsage()
             guard installationSnapshotIsCurrent(generation) else { return }
@@ -823,15 +883,25 @@ final class AppState {
                 snap.connectors[i].mode = connectorValue(config.connectorModes, for: name)
                     ?? config.guardrailMode ?? "observe"
                 snap.connectors[i].rulePack = connectorValue(config.connectorRulePacks, for: name) ?? "default"
-                if let s = stats.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value {
+                if hookCallStats.available {
+                    let persisted = persistedStats.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+                    snap.connectors[i].calls = persisted?.hookCalls ?? 0
+                    snap.connectors[i].blocks = persisted?.blocks ?? 0
+                    snap.connectors[i].alerts = persisted?.alerts ?? 0
+                    // tui/app.py::_connector_last_activity: the later of the
+                    // gateway's last_activity_at and the newest audit row.
+                    snap.connectors[i].lastActivity = [snap.connectors[i].liveLastActivity, persisted?.lastActivity]
+                        .compactMap { $0 }.max()
+                } else if let s = stats.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value {
                     if snap.connectors[i].calls == 0 { snap.connectors[i].calls = s.hookCalls }
                     if snap.connectors[i].blocks == 0 { snap.connectors[i].blocks = s.blocks }
                     snap.connectors[i].alerts = s.alerts
-                    snap.connectors[i].lastActivity = s.lastActivity
+                    snap.connectors[i].lastActivity = s.lastActivity ?? snap.connectors[i].liveLastActivity
+                } else {
+                    snap.connectors[i].lastActivity = snap.connectors[i].liveLastActivity
                 }
             }
             connectorStatsCache = stats
-            connectorStatsAllTimeCache = allTimeStats
             health = snap
             if let usage {
                 aiSnapshot = usage
@@ -903,28 +973,17 @@ final class AppState {
         await checkForUpdates() // no-op unless 6h have passed
     }
 
-    func refreshAlerts() async {
+    /// `force` reloads the runtime's alert list even when nothing it depends
+    /// on has changed (the Refresh button, and after a disposition command).
+    func refreshAlerts(force: Bool = false) async {
+        if force { alertReloadRequested = true }
         guard !alertRefreshInProgress, !installationBindInProgress else { return }
         alertRefreshInProgress = true
         defer { alertRefreshInProgress = false }
         let generation = installationGeneration
         let activeAudit = audit
         let activeStream = stream
-        // Parity with the TUI's flat_rows: audit alert queue (severity-bearing
-        // rows from list_alerts) + one row per scan block grouped by scan_id
-        // from gateway.jsonl + egress rows. Nested findings stay inside their
-        // block (the chips never count them).
-        let queue = await activeAudit.alertQueueEvents(limit: 500)
-        guard installationSnapshotIsCurrent(generation) else { return }
-        let blocks = await activeStream.scanBlocks
-        guard installationSnapshotIsCurrent(generation) else { return }
         let egress = await activeStream.egress
-        guard installationSnapshotIsCurrent(generation) else { return }
-        let hookCalls = await activeAudit.overviewHookCallCount()
-        guard installationSnapshotIsCurrent(generation) else { return }
-        let blockCount = await activeAudit.overviewBlockCount()
-        guard installationSnapshotIsCurrent(generation) else { return }
-        let detectionOnly = await activeAudit.countDetectionOnlyFindings(since: Date().addingTimeInterval(-24 * 3600))
         guard installationSnapshotIsCurrent(generation) else { return }
 
         // count_recent_silent_bypass: allow-decision LLM-shaped bypasses in
@@ -938,45 +997,103 @@ final class AppState {
                 && ((branch == "passthrough" && $0.looksLikeLLM) || branch == "shape")
         }.count
 
-        var canonicalRows: [AuditEvent]?
-        if installedRuntimeVersion?.hasPrefix("1.") == true {
-            let result = await cli.run(arguments: ["alerts", "--json", "--limit", "500"], mutation: false)
-            guard installationSnapshotIsCurrent(generation) else { return }
-            guard result.succeeded, let parsed = RuntimeV1Alerts.parse(result.output) else {
-                alertLoadError = "The runtime alert list could not be refreshed. Previously loaded alerts may be stale; retry Refresh or review runtime diagnostics."
-                return
-            }
-            canonicalRows = parsed
-        }
-        alertLoadError = nil
-        var rows: [AlertRow] = queue.map { .audit($0) }
-        rows += blocks.map { .scan($0) }
-        rows += egress.suffix(100).filter {
-            let decision = $0.decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return (decision != "allow" && decision != "allowed") || $0.looksLikeLLM
-        }.map { .egress($0) }
-        if let canonicalRows { rows = canonicalRows.map { .audit($0) } }
-        rows.sort { $0.timestamp > $1.timestamp }
+        // Whether anything the alert list depends on moved since it was last
+        // loaded: a row that could be an alert, or a disposition (also one
+        // recorded by the TUI or the CLI). The check is two index reads.
+        let probe = await activeAudit.alertChangeProbe(sinceRow: alertLoadedRow)
+        guard installationSnapshotIsCurrent(generation) else { return }
+        // A pre-1.x runtime reads its queue in-process (no CLI), partly from
+        // gateway.jsonl, which the probe does not watch: it loads every time.
+        let runtimeV1 = installedRuntimeVersion?.hasPrefix("1.") == true
+        let reloadDue = !runtimeV1 || alertReloadRequested || alertLoadError != nil || probe == nil
+            || probe?.mayHaveNewAlerts == true || probe?.dispositions != alertLoadedDispositions
+            || Date().timeIntervalSince(alertLoadedAt) >= Self.alertReloadInterval
 
-        let fresh = rows.filter { !dismissedIDs.contains($0.id) }
-
-        // Determine notifications before the single publication block below.
+        var fresh = unackedAlerts
+        var rowsToNotify: [AlertRow] = []
         let highWater = Date(timeIntervalSince1970: seenAlertHighWater)
         var newest = highWater
-        var rowsToNotify: [AlertRow] = []
-        for row in fresh where row.timestamp > highWater {
-            newest = max(newest, row.timestamp)
-            let wantNotify = (row.severity == .critical && notifyCritical) || (row.severity == .high && notifyHigh)
-            if wantNotify { rowsToNotify.append(row) }
+        var detectionOnly = detectionOnlyFindings24h
+        var lane = actionableLaneAlerts
+        if reloadDue {
+            var rows: [AlertRow]
+            if runtimeV1 {
+                // Release 1.0's canonical alert selection, with the rule,
+                // decision and agent facts the runtime derives for each row.
+                let result = await cli.run(arguments: ["alerts", "--json", "--limit", "500"], mutation: false)
+                guard installationSnapshotIsCurrent(generation) else { return }
+                guard result.succeeded, let parsed = RuntimeV1Alerts.parse(result.output) else {
+                    alertLoadError = "The runtime alert list could not be refreshed. Previously loaded alerts may be stale; retry Refresh or review runtime diagnostics."
+                    return
+                }
+                rows = parsed.map { .audit($0) }
+                // The newest actionable alerts, read on their own as the
+                // TUI's default view does: the newest 500 of every severity
+                // can leave older CRITICAL / HIGH alerts out. Rows the list
+                // above already holds keep its richer facts.
+                let actionable = await activeAudit.actionableAlertEvents(limit: 500)
+                guard installationSnapshotIsCurrent(generation) else { return }
+                let listed = Set(parsed.map(\.id))
+                if let actionable {
+                    lane = actionable.filter { !listed.contains($0.id) }.map { .audit($0) }
+                } else {
+                    lane = lane.filter { row in row.alertID.map { !listed.contains($0) } ?? false }
+                }
+            } else {
+                lane = []
+                // Parity with the pre-1.x TUI's flat_rows: audit alert queue
+                // (severity-bearing rows from list_alerts) + one row per scan
+                // block grouped by scan_id from gateway.jsonl + egress rows.
+                // Nested findings stay inside their block (the chips never
+                // count them).
+                let queue = await activeAudit.alertQueueEvents(limit: 500)
+                guard installationSnapshotIsCurrent(generation) else { return }
+                let blocks = await activeStream.scanBlocks
+                guard installationSnapshotIsCurrent(generation) else { return }
+                rows = queue.map { .audit($0) }
+                rows += blocks.map { .scan($0) }
+                rows += egress.suffix(100).filter {
+                    let decision = $0.decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return (decision != "allow" && decision != "allowed") || $0.looksLikeLLM
+                }.map { .egress($0) }
+            }
+            detectionOnly = await activeAudit.countDetectionOnlyFindings(since: Date().addingTimeInterval(-24 * 3600))
+            guard installationSnapshotIsCurrent(generation) else { return }
+            alertLoadError = nil
+            alertReloadRequested = false
+            alertLoadedAt = Date()
+            alertLoadedRow = probe?.newestRow
+            alertLoadedDispositions = probe?.dispositions ?? -1
+            rows.sort { $0.timestamp > $1.timestamp }
+            fresh = rows.filter { !dismissedIDs.contains($0.id) }
+            lane = lane.filter { !dismissedIDs.contains($0.id) }
+
+            // Determine notifications before the single publication block below.
+            for row in fresh where row.timestamp > highWater {
+                newest = max(newest, row.timestamp)
+                let wantNotify = (row.severity == .critical && notifyCritical) || (row.severity == .high && notifyHigh)
+                if wantNotify { rowsToNotify.append(row) }
+            }
         }
-        // Gather every count before publishing so Overview, the sidebar, Alerts,
-        // and the menu bar advance as one coherent security snapshot.
-        let nextMetrics = OverviewEnforcementMetrics(
-            hookCalls: hookCalls,
-            blocks: blockCount,
-            findings: fresh.filter { $0.severity > .info }.count,
-            updatedAt: Date()
-        )
+
+        // Hook Calls and Blocks: the persisted totals of the Overview scope
+        // (tui/app.py::_overview_metric_data — every rostered connector on a
+        // multi-connector install, else every connector). An audit schema
+        // that cannot give them falls back to the newest-rows window.
+        var nextMetrics = OverviewEnforcementMetrics(findings: fresh.filter { $0.severity > .info }.count, updatedAt: Date())
+        if hookCallStats.available {
+            let roster = activeConnectorNames
+            let totals = hookCallStats.totals(scope: roster.count > 1 ? roster : [])
+            nextMetrics.hookCalls = totals.calls
+            nextMetrics.blocks = totals.blocked
+            nextMetrics.allowed = totals.allowed
+            nextMetrics.warned = totals.warned
+            nextMetrics.allTime = true
+        } else {
+            nextMetrics.hookCalls = await activeAudit.overviewHookCallCount()
+            guard installationSnapshotIsCurrent(generation) else { return }
+            nextMetrics.blocks = await activeAudit.overviewBlockCount()
+        }
 
         guard installationSnapshotIsCurrent(generation) else { return }
         silentBypassCount = nextSilentBypassCount
@@ -994,8 +1111,21 @@ final class AppState {
         if fresh != unackedAlerts {
             unackedAlerts = fresh
         }
+        if lane != actionableLaneAlerts { actionableLaneAlerts = lane }
         if detectionOnly != detectionOnlyFindings24h { detectionOnlyFindings24h = detectionOnly }
         overviewEnforcementMetrics = nextMetrics
+    }
+
+    /// The Connectors table's audit totals from the persisted hook counters.
+    private static func connectorStats(from stats: HookCallStats) -> [String: AuditStore.ConnectorStats] {
+        guard stats.available else { return [:] }
+        var out: [String: AuditStore.ConnectorStats] = [:]
+        for (name, totals) in stats.connectors where name != HookCallStats.unattributed {
+            out[name] = AuditStore.ConnectorStats(
+                hookCalls: totals.calls, blocks: totals.blocked, alerts: totals.warned, lastActivity: totals.newest
+            )
+        }
+        return out
     }
 
     // MARK: - Actions
@@ -1113,73 +1243,103 @@ final class AppState {
         connectorSetupInFlight.contains(ConnectorOnboarding.normalizedConnector(name))
     }
 
-    /// Runtime 0.8.9 keeps severity selectors and confirms broad mutations
-    /// interactively. The invocation helper supplies that confirmation over
-    /// stdin while remaining compatible with older runtimes that ignore it.
-    /// Audit rows drop from the queue via the acknowledgement projection;
-    /// synthetic stream rows remain a local hide because they have no protected
-    /// audit disposition.
+    /// Acknowledge exactly the given alerts (TUI `x`): `defenseclaw alerts
+    /// acknowledge --id <id>…`, recorded in Activity. Synthetic scan and
+    /// egress rows of a pre-1.x runtime have no protected audit disposition
+    /// and are hidden locally instead.
     func acknowledge(_ rows: [AlertRow]) async {
+        await applyDisposition(.acknowledge, to: rows)
+    }
+
+    /// Dismiss exactly the given alerts from the active list (TUI `d`, `c`
+    /// and `C`): `defenseclaw alerts dismiss --id <id>…`. The audit trail
+    /// keeps the events.
+    func dismissViaRuntime(_ rows: [AlertRow]) async {
+        await applyDisposition(.dismiss, to: rows)
+    }
+
+    /// One disposition command per batch of exact alert IDs on a 1.x runtime
+    /// (tui/panels/alerts.py::_alert_id_command_args). Every ID is checked
+    /// against the gateway's own ID rule before it reaches argv. An older
+    /// runtime only selects by severity, so there the whole severity class
+    /// of each selected row is addressed, with the confirmation it asks for
+    /// supplied on stdin.
+    private func applyDisposition(_ disposition: AlertDispositionCommand.Disposition, to rows: [AlertRow]) async {
         guard !rows.isEmpty, !ackInProgress else { return }
         ackInProgress = true
         defer { ackInProgress = false }
 
         ackError = nil
-        var severities = Set<Severity>()
-        var localRows: [AlertRow] = []
-        for row in rows {
-            if case .audit = row {
-                severities.insert(row.severity)
-            } else {
-                localRows.append(row)
-            }
-        }
+        let auditRows = rows.filter { $0.alertID != nil }
+        let localRows = rows.filter { $0.alertID == nil }
+        let verb = disposition == .acknowledge ? "Acknowledge" : "Dismiss"
+        let done = disposition == .acknowledge ? "acknowledged" : "dismissed"
         var failures: [String] = []
-        for severity in severities.sorted(by: >) {
-            let invocation = AlertDispositionCommand.acknowledge(severity: severity.rawValue)
-            let result = await runCommand(
-                title: "Acknowledge \(severity.rawValue) alerts",
-                arguments: invocation.arguments,
-                standardInput: invocation.standardInput,
-                category: "alerts",
-                origin: "Alerts",
-                successEffects: ["\(severity.rawValue) alerts acknowledged"]
-            )
-            if !result.succeeded {
-                let detail = result.output
-                    .split(separator: "\n")
-                    .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
-                    .map { String($0.prefix(120)) }
-                failures.append(
-                    "\(severity.rawValue) failed (exit \(result.exitCode))"
-                        + (detail.map { ": \($0)" } ?? "")
-                )
+        func failureDetail(_ result: CLIResult) -> String {
+            let detail = result.output
+                .split(separator: "\n")
+                .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+                .map { String($0.prefix(160)) }
+            return "exit \(result.exitCode)" + (detail.map { ": \($0)" } ?? "")
+        }
+
+        if !auditRows.isEmpty {
+            guard installationMutationsAllowed else {
+                ackError = installationReadOnlyReason ?? "This installation is read only."
+                return
+            }
+            if AlertDispositionCommand.supportsExactIDs(runtimeVersion: installedRuntimeVersion) {
+                let plan = AlertDispositionCommand.exactInvocations(disposition, ids: auditRows.compactMap(\.alertID))
+                if !plan.rejected.isEmpty {
+                    failures.append("\(plan.rejected.count) alert(s) carry an ID the runtime does not accept and were left unchanged")
+                }
+                for (index, invocation) in plan.invocations.enumerated() {
+                    let count = invocation.arguments.filter { $0 == "--id" }.count
+                    let batch = plan.invocations.count > 1 ? " (batch \(index + 1) of \(plan.invocations.count))" : ""
+                    let result = await runCommand(
+                        title: "\(verb) \(count) alert\(count == 1 ? "" : "s")\(batch)",
+                        arguments: invocation.arguments,
+                        standardInput: invocation.standardInput,
+                        category: "alerts",
+                        origin: "Alerts",
+                        successEffects: ["\(count) alert\(count == 1 ? "" : "s") \(done)"]
+                    )
+                    if !result.succeeded {
+                        failures.append(failureDetail(result))
+                        break // later batches would fail the same way; nothing is half-reported
+                    }
+                }
+            } else {
+                let severities = Set(auditRows.map(\.severity))
+                for severity in severities.sorted(by: >) {
+                    let invocation = disposition == .acknowledge
+                        ? AlertDispositionCommand.acknowledge(severity: severity.rawValue)
+                        : AlertDispositionCommand.dismiss(severity: severity.rawValue)
+                    let result = await runCommand(
+                        title: "\(verb) \(severity.rawValue) alerts",
+                        arguments: invocation.arguments,
+                        standardInput: invocation.standardInput,
+                        category: "alerts",
+                        origin: "Alerts",
+                        successEffects: ["\(severity.rawValue) alerts \(done)"]
+                    )
+                    if !result.succeeded { failures.append("\(severity.rawValue): \(failureDetail(result))") }
+                }
             }
         }
         if failures.isEmpty {
             for row in localRows { dismissedIDs.insert(row.id) }
+            if !localRows.isEmpty { unackedAlerts.removeAll { row in localRows.contains { $0.id == row.id } } }
         } else {
-            ackError = "alerts acknowledge " + failures.joined(separator: "; ")
+            ackError = "alerts \(disposition.rawValue) failed — " + failures.joined(separator: "; ")
         }
-        await refreshAlerts()
+        await refreshAlerts(force: true)
     }
 
-    /// Severity-wide dismissal with the same cross-runtime confirmation bridge.
-    func dismissViaCLI(severity: Severity?) async {
-        ackError = nil
-        let invocation = AlertDispositionCommand.dismiss(severity: severity?.rawValue)
-        let result = await runCommand(
-            title: "Dismiss alerts",
-            arguments: invocation.arguments,
-            standardInput: invocation.standardInput,
-            category: "alerts",
-            origin: "Alerts",
-            successEffects: ["Alert queue updated"]
-        )
-        if !result.succeeded {
-            ackError = "alerts dismiss \(severity?.rawValue ?? "all") failed (exit \(result.exitCode))"
-        }
-        await refreshAlerts()
+    /// True when `alerts acknowledge|dismiss --id` is available, so a
+    /// disposition addresses exactly the selected alerts.
+    var alertDispositionsAreExact: Bool {
+        AlertDispositionCommand.supportsExactIDs(runtimeVersion: installedRuntimeVersion)
     }
 
     func dismiss(_ rows: [AlertRow]) {
@@ -1189,14 +1349,67 @@ final class AppState {
 
     // MARK: - OpenShell sandboxes
 
+    /// The caller's own sandbox policy on a managed computer, as the daemon
+    /// last explained it (the `managed` object of GET /policy/explain); nil
+    /// until read, and on a computer that is not managed. On a managed
+    /// computer it, not config.yaml, says what the organization lets the
+    /// user unblock and run (SandboxesPanelModel.managed_explain).
+    var sandboxManagedExplain: SandboxManagedExplain?
+    /// When the last read of it failed, so a daemon that does not answer is
+    /// asked again only after SandboxManagedExplain.retrySeconds.
+    @ObservationIgnored private var sandboxExplainFailedAt: Date?
+
     func sandboxInspectionMayRead(generation: Int) -> Bool {
         installationSnapshotIsCurrent(generation) && !updateOperationInProgress
     }
 
+    /// `sandbox.admin.allow_unblock` as this installation's config.yaml
+    /// spells it (`openshell.admin.allow_unblock` in a config_version 9
+    /// file), for the texts that name the switch.
+    private var sandboxAllowUnblockKey: String {
+        SandboxConfigKeys.displayKey(
+            configVersion: SandboxConfigKeys.documentConfigVersion(config.raw), "sandbox.admin.allow_unblock"
+        )
+    }
+
+    /// The organization's switches the panel honours before it asks the
+    /// daemon. On a managed computer they come from the daemon's explain,
+    /// never from the local file (admin_policy_from_explain); elsewhere
+    /// from `sandbox.admin` in config.yaml, which an administrator-owned
+    /// file (managed_enterprise) is not read for (admin_policy_from_config).
+    var sandboxAdminPolicy: SandboxAdminPolicy {
+        let key = sandboxAllowUnblockKey
+        if sandbox.managed {
+            return sandboxManagedExplain?.adminPolicy(allowUnblockKey: key) ?? SandboxAdminPolicy(allowUnblockKey: key)
+        }
+        let mode = (config.raw["deployment_mode"]?.string ?? "").lowercased()
+        guard !["managed_enterprise", "managed"].contains(mode),
+              let admin = config.raw.sandboxValue("sandbox.admin") else {
+            return SandboxAdminPolicy(allowUnblockKey: key)
+        }
+        return SandboxAdminPolicy(
+            allowUnblock: admin["allow_unblock"]?.bool,
+            allowedHarnesses: admin["allowed_harnesses"]?.sequence?.compactMap(\.string) ?? [],
+            allowUnblockKey: key
+        )
+    }
+
+    private func sandboxConfigList(_ path: String) -> [String] {
+        config.raw.sandboxValue(path)?.sequence?.compactMap(\.string)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
+    }
+
+    /// `sandbox.egress.unblocked`: the hosts every sandbox may reach.
+    var sandboxSavedUnblocks: [String] { sandboxConfigList("sandbox.egress.unblocked") }
+    /// `sandbox.harnesses`: the harnesses set up (empty: setup's defaults).
+    var sandboxConfiguredHarnesses: [String] { sandboxConfigList("sandbox.harnesses") }
+    /// `sandbox.wrappers`: the harnesses whose command runs sandboxed.
+    var sandboxWrappedHarnesses: [String] { sandboxConfigList("sandbox.wrappers") }
+
     /// Whether the sandbox API is worth polling: sandboxes are on in
     /// config.yaml or at the daemon, or the operator is looking at them.
     private var sandboxesWatched: Bool {
-        config.raw["openshell.enabled"]?.bool == true || sandbox.status.enabled || selectedPanel == .sandboxes
+        config.raw.sandboxValue("sandbox.enabled")?.bool == true || sandbox.status.enabled || selectedPanel == .sandboxes
     }
 
     /// Refresh status, sandboxes, asks and new activity (pulse-driven). A
@@ -1259,18 +1472,73 @@ final class AppState {
         let notes = next.merge(events: events, notify: sandboxActivitySynced)
         if status.enabled { sandboxActivitySynced = true }
         sandbox = next
-        guard notifySandboxEvents else { return }
-        for note in notes { postSandboxNotification(note) }
+        if notifySandboxEvents {
+            for note in notes { postSandboxNotification(note) }
+        }
+        await refreshSandboxManagedExplain(status: status, generation: generation)
+    }
+
+    /// On a managed computer, read the caller's own policy when it is new to
+    /// the app or changed (the status's digest differs from the explain's),
+    /// not on every pulse; a read that failed waits for the back-off before
+    /// the next try (sandbox_panel._refresh_sandbox_snapshot).
+    private func refreshSandboxManagedExplain(status: SandboxStatus, generation: Int) async {
+        guard status.managed != nil else {
+            if sandboxManagedExplain != nil { sandboxManagedExplain = nil }
+            sandboxExplainFailedAt = nil
+            return
+        }
+        guard SandboxManagedExplain.due(sandboxManagedExplain, status: status, failedAt: sandboxExplainFailedAt) else { return }
+        _ = await loadSandboxManagedExplain(generation: generation)
+    }
+
+    /// Ask the daemon for the caller's own policy now (GET /policy/explain,
+    /// read only) and keep its managed part. An answer without the policy
+    /// keeps what was read before and counts as a failed read
+    /// (SandboxesPanelModel.set_managed_explain). Returns whether the
+    /// daemon answered with the policy.
+    @discardableResult
+    func loadSandboxManagedExplain(generation: Int? = nil) async -> Bool {
+        let generation = generation ?? installationGeneration
+        let payload = try? await gateway.sandboxPolicyExplain()
+        guard installationSnapshotIsCurrent(generation) else { return false }
+        guard let explain = SandboxManagedExplain.decode(payload) else {
+            sandboxExplainFailedAt = Date()
+            return false
+        }
+        sandboxExplainFailedAt = nil
+        if sandboxManagedExplain != explain { sandboxManagedExplain = explain }
+        return true
     }
 
     /// Unblock a destination for one sandbox (or, with `always`, every sandbox).
     func unblockSandboxDestination(host: String, sandbox name: String, always: Bool) async {
+        // The host and the sandbox come from the daemon's feed: neither may
+        // be read as a flag by `sandbox unblock`.
+        guard SandboxCommands.validHostArgument(host), always || SandboxCommands.validName(name) else {
+            sandboxActionMessage = "The destination or sandbox name is not one DefenseClaw can pass to sandbox unblock. Refresh and try again."
+            sandboxActionFailed = true
+            return
+        }
         let key = "unblock|\(always ? "*" : name)|\(host)"
         let args = ["sandbox", "unblock", host] + (always ? ["--always"] : ["--sandbox", name])
         await runSandboxAction(key: key, title: "Unblock sandbox destination", arguments: args)
     }
 
     func decideSandboxAsk(_ ask: SandboxAsk, approve: Bool, always: Bool = false) async {
+        guard SandboxCommands.validName(ask.sandbox), SandboxCommands.validApprovalID(ask.id) else {
+            sandboxActionMessage = "The ask is not one DefenseClaw can pass to sandbox \(approve ? "approve" : "reject"). Refresh and try again."
+            sandboxActionFailed = true
+            return
+        }
+        // The daemon refuses approve --always for a port on this machine, a
+        // private or IP-literal address, and while the organization turns
+        // unblocks off: never run what cannot be done (SandboxAsk.alwaysRefusal).
+        if approve, always, !ask.alwaysOffered(admin: sandboxAdminPolicy) {
+            sandboxActionMessage = ask.alwaysNote(admin: sandboxAdminPolicy)
+            sandboxActionFailed = true
+            return
+        }
         let args = ["sandbox", approve ? "approve" : "reject", ask.sandbox, ask.id] + (always ? ["--always"] : [])
         await runSandboxAction(key: "ask|\(ask.id)", title: approve ? "Approve sandbox request" : "Reject sandbox request", arguments: args)
     }
@@ -1328,6 +1596,82 @@ final class AppState {
 
     func openSandboxes() {
         selectedPanel = .sandboxes
+    }
+
+    // MARK: - Judge response history (TUI Logs → Verdicts, `J`)
+
+    /// tui/services/judge_history.py::read_judge_response_history — the
+    /// newest retained judge rows from the judge-bodies store and, for an
+    /// install upgraded across the v8 cutover, the audit database. Both are
+    /// read through AuditStore's read-only open path; nothing is created
+    /// beside either file.
+    func judgeResponseHistory(limit: Int = JudgeHistory.defaultLimit) async -> JudgeHistoryResult {
+        let generation = installationGeneration
+        let context = installationContext
+        let boundAudit = audit
+        // judge_history.py::_config_mapping: a config whose sandbox block has
+        // the wrong shape for its config_version is a file the runtime
+        // refuses, so no path is taken from it.
+        let usable = SandboxConfigKeys.versionShapeError(config.raw) == nil
+        let paths = JudgeHistory.resolvePaths(
+            judgeBodiesPath: usable ? config.raw["observability.local.judge_bodies_path"]?.string : nil,
+            localPath: usable ? config.raw["observability.local.path"]?.string : nil,
+            dataDirectory: context.dataDirectory,
+            auditDBURL: context.auditDBURL
+        )
+        func isFile(_ url: URL) -> Bool {
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+        }
+        func resolved(_ url: URL) -> String { url.resolvingSymlinksInPath().path }
+        func records(at url: URL) async -> (rows: [[String: String]], hasTable: Bool)? {
+            // The bound audit database already has an open read-only handle.
+            if resolved(url) == resolved(context.auditDBURL) {
+                return await boundAudit.judgeResponseRecords(limit: limit)
+            }
+            let store = AuditStore(url: url)
+            let result = await store.judgeResponseRecords(limit: limit)
+            await store.close()
+            return result
+        }
+        var sources: [(authoritative: Bool, records: (rows: [[String: String]], hasTable: Bool)?, name: String)] = []
+        if isFile(paths.authoritative) {
+            sources.append((true, await records(at: paths.authoritative), paths.authoritative.lastPathComponent))
+        }
+        if isFile(paths.legacy), resolved(paths.legacy) != resolved(paths.authoritative) {
+            sources.append((false, await records(at: paths.legacy), paths.legacy.lastPathComponent))
+        }
+        guard generation == installationGeneration else { return JudgeHistoryResult() }
+        return JudgeHistory.result(sources: sources, limit: limit)
+    }
+
+    // MARK: - Desktop notifications toggle (TUI Overview / Logs `b`)
+
+    /// tui/app.py::_notifications_currently_enabled — `notifications.enabled`
+    /// in config.yaml; the runtime's default on macOS is on.
+    var runtimeNotificationsEnabled: Bool {
+        config.raw["notifications.enabled"]?.bool ?? true
+    }
+
+    /// tui/screens/notifications.py::notifications_command — flip the
+    /// runtime's desktop notifications with `defenseclaw setup notifications
+    /// on|off --yes`, recorded in Activity. Only ever called from a confirmed
+    /// click.
+    func setRuntimeNotifications(enabled: Bool) {
+        guard installationMutationsAllowed else { return }
+        let action = enabled ? "on" : "off"
+        selectedPanel = .activity
+        Task {
+            _ = await runCommand(
+                title: "Turn desktop notifications \(action)",
+                arguments: ["setup", "notifications", action, "--yes"],
+                mutation: true,
+                category: "setup",
+                origin: "Overview",
+                successEffects: ["Desktop notifications turned \(action)"],
+                refreshOnSuccess: true
+            )
+        }
     }
 
     // MARK: - Panel deep links
@@ -1476,6 +1820,7 @@ final class AppState {
             availableRuntimeUpdate = nil
             runtimeSetupCommands = nil
             runtimeDiscoveryCommands = nil
+            runtimeRootCommands = nil
             runtimeVersionError = "DefenseClaw CLI not found. Set its path in Connection."
             return
         }
@@ -1496,6 +1841,10 @@ final class AppState {
             guard installationSnapshotIsCurrent(generation) else { return }
             runtimeDiscoveryCommands = runtimeHelp.succeeded
                 ? CommandRegistry.setupCommands(from: runtimeHelp.output) : nil
+            let rootHelp = await cli.run(arguments: ["--help"], mutation: false)
+            guard installationSnapshotIsCurrent(generation) else { return }
+            runtimeRootCommands = rootHelp.succeeded
+                ? CommandRegistry.setupCommands(from: rootHelp.output) : nil
             runtimeVersionError = nil
             // A detected, working CLI supersedes an earlier bundled-install
             // failure (e.g. the user installed via the shell script instead);
@@ -1507,6 +1856,7 @@ final class AppState {
             availableRuntimeUpdate = nil
             runtimeSetupCommands = nil
             runtimeDiscoveryCommands = nil
+            runtimeRootCommands = nil
             runtimeVersionError = result.succeeded
                 ? "Could not read the installed runtime version."
                 : "Runtime version check failed (exit \(result.exitCode))."
@@ -1879,15 +2229,29 @@ final class AppState {
         }
 
         // Gateway: standalone-mode summary when disabled, else uptime.
+        // `health.gateway` is the OpenClaw fleet uplink. A hook-only roster
+        // never uses it, so its "disabled" says nothing about the sidecar:
+        // the row then shows the sidecar's own availability and uptime
+        // (overview_state.py::subsystem_state / gateway_detail).
+        let uplinkUnused = fleetUplinkUnused
         let gatewayDetail: String = {
             let g = sub("gateway")
-            if (g?.state.lowercased() ?? "") == "disabled", let summary = g?.details["summary"], !summary.isEmpty {
+            if !uplinkUnused, (g?.state.lowercased() ?? "") == "disabled",
+               let summary = g?.details["summary"], !summary.isEmpty {
                 return summary
             }
             let secs = health.uptimeMs / 1000
             guard secs > 0 else { return "" }
             let h = secs / 3600, m = (secs % 3600) / 60
             return h > 0 ? "up \(h)h \(m)m" : "up \(m)m"
+        }()
+        let gatewayState = uplinkUnused ? gatewayAvailability.state : state("gateway")
+        // Telemetry: a failing export is not a healthy service
+        // (overview_state.py::subsystem_state, GAP-2432).
+        let telemetryState: String = {
+            let reported = state("telemetry")
+            let healthy = ["running", "healthy"].contains(reported.trimmingCharacters(in: .whitespaces).lowercased())
+            return healthy && !health.failingExportDestinations.isEmpty ? "degraded" : reported
         }()
 
         // Watchdog: "N skill dirs, M plugin dirs".
@@ -1926,21 +2290,73 @@ final class AppState {
             return parts.joined(separator: ", ")
         }()
 
-        return [
-            ServiceStatus(key: "gateway", name: "Gateway", state: state("gateway"), detail: gatewayDetail),
+        var rows = [
+            ServiceStatus(key: "gateway", name: "Gateway", state: gatewayState, detail: gatewayDetail),
             ServiceStatus(key: "agent", name: "Agent", state: agentState, detail: agentDetail),
             ServiceStatus(key: "watchdog", name: "Watchdog", state: state("watcher"), detail: watchdogDetail),
             ServiceStatus(key: "guardrail", name: "Guardrail", state: state("guardrail"), detail: guardrailDetail),
             ServiceStatus(key: "api", name: "API", state: state("api"), detail: sub("api")?.details["addr"] ?? ""),
+        ]
+        // The gateway does not always report sink health; a permanent
+        // "disabled" row for a service nobody reported only adds noise, so
+        // the row exists only when /health names it (tui/app.py
+        // ::_service_reported, GAP-1158).
+        if let sinks = sub("sinks"),
+           !["", "unknown"].contains(sinks.state.trimmingCharacters(in: .whitespaces).lowercased()) {
             // Deliberate Mac extra: the TUI leaves the Sinks detail empty,
             // but the /health summary ("1 of 1 enabled") is worth showing.
-            ServiceStatus(key: "sinks", name: "Sinks", state: state("sinks"),
-                          detail: sub("sinks")?.details["summary"] ?? ""),
-            ServiceStatus(key: "telemetry", name: "Telemetry", state: state("telemetry"),
+            rows.append(ServiceStatus(key: "sinks", name: "Sinks", state: sinks.state,
+                                      detail: sinks.details["summary"] ?? ""))
+        }
+        rows += [
+            ServiceStatus(key: "telemetry", name: "Telemetry", state: telemetryState,
                           detail: health.telemetryDetail),
             ServiceStatus(key: "ai_discovery", name: "AI Discovery", state: state("ai_discovery"), detail: aiDetail),
             ServiceStatus(key: "sandbox", name: "Sandbox", state: state("sandbox"), detail: ""),
         ]
+        return rows
+    }
+
+    /// overview_state.py::_fleet_uplink_unused — the OpenClaw fleet uplink is
+    /// off and no configured connector would use it. Only the proxy
+    /// connectors (OpenClaw, ZeptoClaw) talk to a fleet; with no connector
+    /// configured yet the daemon's own wording stays.
+    var fleetUplinkUnused: Bool {
+        guard gatewayReachable,
+              (health.subsystem("gateway")?.state ?? "").trimmingCharacters(in: .whitespaces).lowercased() == "disabled"
+        else { return false }
+        var names = Set((config.connectors + Array(config.connectorModes.keys)).map(ConnectorOnboarding.normalizedConnector))
+        names.insert(ConnectorOnboarding.normalizedConnector(config.connectorName ?? ""))
+        names.insert(ConnectorOnboarding.normalizedConnector(config.displayClawMode))
+        names.remove("")
+        return !names.isEmpty && names.isDisjoint(with: ["openclaw", "zeptoclaw"])
+    }
+
+    /// overview_state.py::gateway_availability_from_health — whether the
+    /// local sidecar is up. A /health answer with the fleet uplink disabled
+    /// still proves the daemon is online, the normal hook-only topology.
+    var gatewayAvailability: (state: String, detail: String) {
+        guard gatewayReachable else { return ("offline", "") }
+        func normalized(_ key: String) -> String {
+            (health.subsystem(key)?.state ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        func detail(_ key: String) -> String {
+            let subsystem = health.subsystem(key)
+            return subsystem?.detail?.nonEmpty ?? subsystem?.details["summary"] ?? ""
+        }
+        switch normalized("api") {
+        case "stopped", "offline", "down": return ("offline", detail("api"))
+        case "error", "failed": return ("error", detail("api"))
+        case "starting", "reconnecting": return ("starting", detail("api"))
+        default: break
+        }
+        switch normalized("gateway") {
+        case "running", "ready", "healthy", "ok", "active", "disabled": return ("running", detail("gateway"))
+        case "starting", "reconnecting": return ("starting", detail("gateway"))
+        case "stopped", "offline", "down": return ("offline", detail("gateway"))
+        case "error", "failed": return ("error", detail("gateway"))
+        default: return ("unknown", detail("gateway"))
+        }
     }
 
     // MARK: - Command-output chrome (TUI Y / Ctrl+S / Shift+D)
@@ -1949,24 +2365,56 @@ final class AppState {
     /// the clipboard, with the two warn cases surfaced as notifications.
     func copyLastCommandOutput() {
         guard let entry = activity.entries.first else {
-            notify(title: "DefenseClaw", body: "No command output to copy yet.", id: "yank-\(Date().timeIntervalSince1970)")
+            toast(.warn, "No command output to copy yet.")
             return
         }
         let body = entry.output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else {
-            notify(title: "DefenseClaw", body: "Last command produced no output.", id: "yank-\(Date().timeIntervalSince1970)")
+            toast(.warn, "Last command produced no output.")
             return
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(entry.output, forType: .string)
-        notify(title: "DefenseClaw", body: "Copied last output to clipboard.", id: "yank-\(Date().timeIntervalSince1970)")
+        toast(.success, "Copied last output to clipboard (\(entry.output.count) characters).")
+    }
+
+    /// The TUI Activity panel's `!`: run a finished entry's command again,
+    /// through the same recorded path. Only entries that kept a rerun plan
+    /// qualify (CommandActivityEntry.Rerun.plan), and a mutation is run only
+    /// on an installation that allows one; the caller confirms it first.
+    func rerunActivityEntry(_ entry: CommandActivityEntry) {
+        guard let rerun = entry.rerun, entry.finishedAt != nil else { return }
+        guard !rerun.mutation || installationMutationsAllowed else {
+            toast(.warn, installationReadOnlyReason ?? "This installation is read only.")
+            return
+        }
+        Task {
+            await runCommand(
+                title: entry.title, binary: rerun.binary, arguments: rerun.arguments,
+                mutation: rerun.mutation, category: entry.category, origin: "Activity",
+                refreshOnSuccess: rerun.mutation
+            )
+        }
+    }
+
+    /// Write one entry's output, with the run-header preamble, where the
+    /// person chooses (the TUI saves any Activity entry, not only the last).
+    func activityExportText(_ entry: CommandActivityEntry) -> String {
+        let iso = ISO8601DateFormatter()
+        return """
+        # \(entry.command)
+        # \(entry.statusLabel.lowercased())
+        # started \(iso.string(from: entry.startedAt))
+        # saved   \(iso.string(from: Date()))
+
+        """ + entry.output + "\n"
     }
 
     /// The TUI's Ctrl+S: write the last command's output (with the run-header
     /// preamble) to <data_dir>/last-run.log with mode 0600 from creation.
     func exportLastCommandOutput() {
         guard let entry = activity.entries.first else {
-            notify(title: "DefenseClaw", body: "No command output to save yet.", id: "export-\(Date().timeIntervalSince1970)")
+            toast(.warn, "No command output to save yet.")
             return
         }
         let iso = ISO8601DateFormatter()
@@ -1978,19 +2426,15 @@ final class AppState {
 
         """
         guard installationMutationsAllowed else {
-            notify(
-                title: "DefenseClaw",
-                body: installationReadOnlyReason ?? "This installation is read only.",
-                id: "export-denied-\(Date().timeIntervalSince1970)"
-            )
+            toast(.warn, installationReadOnlyReason ?? "This installation is read only.")
             return
         }
         let target = installationContext.dataDirectory.appendingPathComponent("last-run.log")
         do {
             try SecureFileWriter.write(header + entry.output + "\n", to: target)
-            notify(title: "DefenseClaw", body: "Wrote last-run.log → \(target.path)", id: "export-\(Date().timeIntervalSince1970)")
+            toast(.success, "Wrote last-run.log → \(target.path)")
         } catch {
-            notify(title: "DefenseClaw", body: "Save failed: \(error.localizedDescription)", id: "export-\(Date().timeIntervalSince1970)")
+            toast(.error, "Save failed: \(error.localizedDescription)")
         }
     }
 
@@ -1999,14 +2443,13 @@ final class AppState {
     /// summary, and reload the doctor cache it rewrites.
     func runBackgroundDiagnose() {
         guard !diagnoseRunning, !installationBindInProgress else {
-            notify(title: "DefenseClaw", body: "Diagnose already running — waiting for the current probe to finish.",
-                   id: "diag-\(Date().timeIntervalSince1970)")
+            toast(.info, "Diagnose already running — waiting for the current probe to finish.")
             return
         }
         let generation = installationGeneration
         let dataDirectory = installationContext.dataDirectory
         diagnoseRunning = true
-        notify(title: "DefenseClaw", body: "Running defenseclaw doctor…", id: "diag-start-\(Date().timeIntervalSince1970)")
+        toast(.info, "Running defenseclaw doctor…")
         Task {
             // TUI: 60s budget, then kill the probe.
             let runID = UUID()
@@ -2022,11 +2465,9 @@ final class AppState {
             let lines = result.output.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
             let summary = Self.diagnoseSummaryLine(lines)
             if result.succeeded {
-                notify(title: "Doctor OK", body: summary.isEmpty ? "All checks completed." : summary,
-                       id: "diag-ok-\(Date().timeIntervalSince1970)")
+                toast(.success, "Doctor OK · " + (summary.isEmpty ? "All checks completed." : summary), title: "Doctor OK")
             } else {
-                notify(title: "Doctor exit \(result.exitCode)", body: lines.last ?? "",
-                       id: "diag-fail-\(Date().timeIntervalSince1970)")
+                toast(.error, "Doctor exit \(result.exitCode)" + ((lines.last ?? "").isEmpty ? "" : " · \(lines.last ?? "")"), title: "Doctor exit \(result.exitCode)")
             }
         }
     }
@@ -2150,10 +2591,13 @@ final class AppState {
 
     var overviewNotices: [OverviewNotice] {
         var notices: [OverviewNotice] = []
-        let gatewayState = (health.subsystem("gateway")?.state ?? "")
-            .trimmingCharacters(in: .whitespaces).lowercased()
-        let gatewayBroken = !gatewayReachable || !["running", "disabled"].contains(gatewayState)
-        let gatewayStandalone = gatewayReachable && gatewayState == "disabled"
+        // overview_state.py::build_notices reads the sidecar's availability,
+        // not the fleet uplink: a /health answer with the uplink disabled is
+        // a running gateway.
+        let availability = gatewayAvailability
+        let gatewayBroken = ["", "unknown", "offline", "stopped", "error", "failed"].contains(availability.state)
+        let gatewayStandalone = gatewayReachable
+            && (health.subsystem("gateway")?.state ?? "").trimmingCharacters(in: .whitespaces).lowercased() == "disabled"
         let guardrailOff = !config.guardrailEnabled
         // 1.0.7 runs the venv copy of skill-scanner even when it is not
         // linked into PATH, so an unlinked install is not "unavailable". Until
@@ -2167,12 +2611,23 @@ final class AppState {
             notices.append(.init(level: .info, message: "First time? Head to the Setup panel to configure DefenseClaw.", action: .openSetup))
         }
         if gatewayBroken {
-            notices.append(.init(level: .error, message: gatewayStartupError
-                ?? (gatewayStartupInProgress
-                    ? "Starting the gateway automatically…"
-                    : "Gateway is offline"),
-                action: gatewayStartupInProgress ? nil : .startGateway))
-        } else if gatewayStandalone {
+            if gatewayReachable, ["error", "failed"].contains(availability.state) {
+                let suffix = availability.detail.isEmpty ? "" : ": \(availability.detail)"
+                notices.append(.init(level: .error, message: "Gateway health check failed\(suffix)"))
+            } else if gatewayReachable, availability.state == "unknown" {
+                notices.append(.init(level: .warn, message: "Gateway status is not available yet"))
+            } else {
+                notices.append(.init(level: .error, message: gatewayStartupError
+                    ?? (gatewayStartupInProgress
+                        ? "Starting the gateway automatically…"
+                        : "Gateway is offline"),
+                    action: gatewayStartupInProgress ? nil : .startGateway))
+            }
+        } else if availability.state == "starting" {
+            notices.append(.init(level: .info, message: "Gateway is starting - health checks will retry automatically"))
+        } else if gatewayStandalone, !fleetUplinkUnused {
+            // overview_state.py::gateway_standalone_hint: the fleet hint says
+            // nothing to a hook-only roster, which never uses the uplink.
             let details = health.subsystem("gateway")?.details ?? [:]
             if let hint = (details["hint"]?.nonEmpty ?? details["summary"]?.nonEmpty) {
                 notices.append(.init(level: .info, message: hint))
@@ -2194,7 +2649,12 @@ final class AppState {
             ))
         }
         if installDetected, guardrailOff {
-            notices.append(.init(level: .warn, message: "LLM guardrail not configured - set it up in Setup → Guardrail", action: .openSetup))
+            // Connectors are set up but the guardrail is off, as after
+            // `defenseclaw uninstall`: say that nothing is guarded.
+            let message = (config.connectors.isEmpty && config.connectorModes.isEmpty)
+                ? "LLM guardrail not configured - set it up in Setup → Guardrail"
+                : "Guardrail is off - no connector is guarded; set it up in Setup → Guardrail"
+            notices.append(.init(level: .warn, message: message, action: .openSetup))
         }
         if !skillScannerAvailable {
             notices.append(.init(level: .warn, message: "skill-scanner unavailable - repair the DefenseClaw installation"))
@@ -2202,17 +2662,51 @@ final class AppState {
         if silentBypassCount > 0 {
             notices.append(.init(level: .warn, message: "\(silentBypassCount) silent LLM bypass event(s) in the last 5m - see Alerts -> egress", action: .openAlerts))
         }
+        // A stopped gateway leaves its last /health payload behind; a notice
+        // read from it would be stale.
+        let failingExports = gatewayReachable ? health.failingExportDestinations : []
+        if let first = failingExports.first {
+            let names = failingExports.prefix(2).joined(separator: ", ")
+                + (failingExports.count > 2 ? " (+\(failingExports.count - 2) more)" : "")
+            notices.append(.init(
+                level: .warn,
+                message: "Telemetry export failing: \(names) - check it with: defenseclaw setup observability test \(first)"
+            ))
+        }
         if let doctor = doctorCache, !doctor.isEmpty {
-            let contradicted = doctor.checks.filter { liveHealthContradicts($0) }
+            let contradicted = doctor.checks.filter { !doctorCheckStaleReason($0).isEmpty }
+            let removed = contradicted.filter { doctorDestinationRemoved($0) }
             let staleFailures = contradicted.filter { $0.status == "fail" }.count
             let effectiveFailed = max(doctor.failed - staleFailures, 0)
             if effectiveFailed > 0 {
                 notices.append(.init(level: .error, message: "Doctor found \(effectiveFailed) failure(s) - see the Doctor card or run: defenseclaw doctor", action: .runHealthCheck))
+            } else if !contradicted.isEmpty, removed.count == contradicted.count {
+                // A failing check for a destination that was removed since
+                // the run is not a current failure.
+                notices.append(.init(level: .info, message: "Doctor checked \(removed.count) removed destination(s) - run Health Check to refresh", action: .runHealthCheck))
             } else if !contradicted.isEmpty {
                 notices.append(.init(level: .info, message: "Doctor cache shows \(contradicted.count) stale failure(s) that /health disagrees with - run Health Check to refresh", action: .runHealthCheck))
             } else if doctor.isStale() {
                 notices.append(.init(level: .info, message: "Doctor cache is stale - run Health Check to re-probe", action: .runHealthCheck))
             }
+
+            let repairFailed = doctor.repairCount("failed")
+            let repairBlocked = doctor.repairCount("blocked")
+            let outcome = doctor.outcomeState()
+            if repairFailed > 0 || repairBlocked > 0 {
+                var parts: [String] = []
+                if repairFailed > 0 { parts.append("\(repairFailed) failed") }
+                if repairBlocked > 0 { parts.append("\(repairBlocked) blocked") }
+                notices.append(.init(level: .error, message: "Doctor repairs: \(parts.joined(separator: ", ")) - see the Doctor card"))
+            } else if outcome == "failed", effectiveFailed == 0, removed.isEmpty,
+                      !doctorFailedOnlyStale(staleFailures: staleFailures, effectiveFailed: effectiveFailed) {
+                // Not for a run whose only failures are stale: that would be
+                // a red banner beside "1 stale failure(s)".
+                notices.append(.init(level: .error, message: "The last Doctor run ended with a failed outcome - see the Doctor card", action: .runHealthCheck))
+            } else if outcome == "warning", doctor.warned == 0 {
+                notices.append(.init(level: .warn, message: "The last Doctor run needs operator attention - see the Doctor card"))
+            }
+
             let missing = doctor.missingRequiredCredentials
             if !missing.isEmpty {
                 let preview = missing.prefix(2).joined(separator: ", ")
@@ -2223,6 +2717,7 @@ final class AppState {
         // TUI parity: health=None (gateway unreachable) skips this block —
         // otherwise stale drift/zero-requests notices freeze alongside the
         // "Gateway is offline" error.
+        var idleNotice: OverviewNotice?
         if gatewayReachable, let primary = health.primaryConnector, installDetected {
             let live = primary.name.trimmingCharacters(in: .whitespaces)
             // The drift check compares against the TUI's claw_mode: claw.mode
@@ -2233,30 +2728,62 @@ final class AppState {
                                                        registered: Array(config.connectorModes.keys)) {
                 notices.append(.init(level: .warn, message: "Connector drift: configured \(friendlyConnectorName(configured)) but gateway is routing for \(friendlyConnectorName(live)) - restart the sidecar after editing claw.mode"))
             }
-            if primary.requests == 0, health.uptimeMs > 60_000 {
-                notices.append(.init(level: .info, message: Self.zeroRequestsNotice(live: live, uptimeMs: health.uptimeMs)))
+            // The idle notice is informational and only true until the first
+            // hook event, so it goes last. Any guarded traffic counts
+            // (overview_state.py::_connector_saw_traffic): OpenClaw's exec
+            // checks are tool inspections, not requests.
+            if health.uptimeMs > 60_000 {
+                let rosterCount = max(config.connectorModes.count, config.connectors.count)
+                if rosterCount > 1, !health.connectors.isEmpty {
+                    // One idle connector out of several is normal; only say
+                    // something when none of them has seen a hook event.
+                    if !health.connectors.contains(where: \.sawTraffic) {
+                        idleNotice = .init(
+                            level: .info,
+                            message: "No hook events in \(Self.durationLabel(uptimeMs: health.uptimeMs)) - normal until an agent runs; run Health Check if this persists",
+                            action: .runHealthCheck
+                        )
+                    }
+                } else if !primary.sawTraffic {
+                    idleNotice = .init(level: .info, message: Self.zeroRequestsNotice(live: live, uptimeMs: health.uptimeMs))
+                }
             }
         }
+        if let idleNotice { notices.append(idleNotice) }
         return notices
+    }
+
+    /// tui/app.py::_overview_alert_review_notice — what stands in for
+    /// "Runtime signals are quiet" while critical or high alerts wait.
+    var overviewAlertReviewNotice: OverviewNotice? {
+        let count = unackedAlerts.filter { $0.severity >= .high }.count
+        guard count > 0 else { return nil }
+        let noun = count == 1 ? "alert needs" : "alerts need"
+        return .init(level: .warn, message: "\(count) critical/high \(noun) review", action: .openAlerts)
+    }
+
+    private static func durationLabel(uptimeMs: Int) -> String {
+        let secs = uptimeMs / 1000
+        let h = secs / 3600, m = (secs % 3600) / 60
+        return h > 0 ? "\(h)h \(m)m" : (m > 0 ? "\(m)m" : "\(secs)s")
     }
 
     /// TUI zero_connector_requests_notice.
     private static func zeroRequestsNotice(live: String, uptimeMs: Int) -> String {
         let name = friendlyConnectorName(live)
-        let secs = uptimeMs / 1000
-        let h = secs / 3600, m = (secs % 3600) / 60
-        let formatted = h > 0 ? "\(h)h \(m)m" : (m > 0 ? "\(m)m" : "\(secs)s")
+        let formatted = durationLabel(uptimeMs: uptimeMs)
+        let lead = "\(name) connector has seen 0 hook events since the gateway started \(formatted) ago"
         switch live.trimmingCharacters(in: .whitespaces).lowercased() {
         case "codex":
-            return "\(name) connector has seen 0 hook events after \(formatted) - normal until Codex emits a hook/notify event; verify ~/.codex hooks if this persists"
+            return "\(lead) - normal until Codex emits a hook/notify event; verify ~/.codex hooks if this persists"
         case "claudecode":
-            return "\(name) connector has seen 0 hook events after \(formatted) - normal until Claude Code emits a hook event; verify Claude Code hooks if this persists"
+            return "\(lead) - normal until Claude Code or Claude Cowork emits a hook event; verify Claude Code hooks if this persists"
         case "omnigent":
-            return "\(name) connector has seen 0 policy events after \(formatted) - normal until OmniGent emits a supported policy callback; verify OmniGent policy setup if this persists"
+            return "\(name) connector has seen 0 policy events since the gateway started \(formatted) ago - normal until OmniGent emits a supported policy callback; verify OmniGent policy setup if this persists"
         case "hermes", "cursor", "devin", "geminicli", "copilot", "openhands", "antigravity", "opencode", "amp":
-            return "\(name) connector has seen 0 hook events after \(formatted) - verify connector hook setup if this persists"
+            return "\(lead) - normal until the agent emits a supported hook; verify connector hook setup if this persists"
         default:
-            return "\(name) connector has seen 0 requests after \(formatted) - verify your agent is dialing the gateway port (gateway.port)"
+            return "\(name) connector has seen 0 requests since the gateway started \(formatted) ago - verify your agent is dialing the gateway port (gateway.port)"
         }
     }
 
@@ -2270,10 +2797,40 @@ final class AppState {
         switch check.label.trimmingCharacters(in: .whitespaces).lowercased() {
         case "sidecar api": return running("api")
         case "guardrail proxy": return running("guardrail")
-        case "openclaw gateway", "gateway": return running("gateway")
+        // The sidecar's availability, not the fleet uplink's state.
+        case "openclaw gateway", "gateway": return gatewayAvailability.state == "running"
         case let label where label.hasPrefix("otel"): return running("telemetry")
         default: return false
         }
+    }
+
+    /// overview_state.py::_doctor_destination_removed — a failing
+    /// "Destination: <name>" check for a destination that was removed since
+    /// the run. Known only while the gateway reports its loaded destinations.
+    func doctorDestinationRemoved(_ check: DoctorCache.Check) -> Bool {
+        let label = check.label.trimmingCharacters(in: .whitespaces)
+        guard gatewayReachable, ["fail", "warn"].contains(check.status),
+              label.lowercased().hasPrefix("destination:"), !health.observabilityRows.isEmpty else { return false }
+        let name = label.dropFirst("destination:".count).trimmingCharacters(in: .whitespaces).lowercased()
+        guard !name.isEmpty else { return false }
+        return !health.observabilityRows.contains { $0.target != "audit_sinks" && $0.name.lowercased() == name }
+    }
+
+    /// overview_state.py::doctor_check_stale_reason — why a cached check no
+    /// longer describes the live state, or "".
+    func doctorCheckStaleReason(_ check: DoctorCache.Check) -> String {
+        if liveHealthContradicts(check) { return "live state OK" }
+        if doctorDestinationRemoved(check) { return "destination removed" }
+        return ""
+    }
+
+    /// overview_state.py::_doctor_failed_only_stale — the run failed only on
+    /// checks the live state now contradicts.
+    private func doctorFailedOnlyStale(staleFailures: Int, effectiveFailed: Int) -> Bool {
+        guard let doctor = doctorCache else { return false }
+        return staleFailures > 0 && effectiveFailed == 0
+            && doctor.repairCount("failed") == 0 && doctor.repairCount("blocked") == 0
+            && doctor.outcomeState() == "failed"
     }
 
     // MARK: - Doctor box (TUI doctor_box)
@@ -2292,6 +2849,13 @@ final class AppState {
         var stale = false
         var checks: [CheckRow] = []
         var allGreen = false
+        /// "healthy" | "warning" | "failed" | "stale" | "" — the run's
+        /// fail-closed outcome (schema-2 caches state it; a failed or
+        /// blocked repair fails a run whose health checks all passed).
+        var runOutcome = ""
+        /// "2 applied", "1 failed", … when the run made or planned repairs.
+        var repairSummaryParts: [String] = []
+        var note = ""
     }
 
     var doctorBox: DoctorBoxState {
@@ -2312,8 +2876,8 @@ final class AppState {
             )
         }
         let top = doctor.topFailures(3)
-        let staleFailures = doctor.checks.filter { $0.status == "fail" && liveHealthContradicts($0) }.count
-        let staleWarnings = doctor.checks.filter { $0.status == "warn" && liveHealthContradicts($0) }.count
+        let staleFailures = doctor.checks.filter { $0.status == "fail" && !doctorCheckStaleReason($0).isEmpty }.count
+        let staleWarnings = doctor.checks.filter { $0.status == "warn" && !doctorCheckStaleReason($0).isEmpty }.count
         let effectiveFailed = max(doctor.failed - staleFailures, 0)
         let effectiveWarned = max(doctor.warned - staleWarnings, 0) + (registrationCheck == nil ? 0 : 1)
         let staleCount = staleFailures + staleWarnings
@@ -2326,22 +2890,51 @@ final class AppState {
         if doctor.skipped > 0 { parts.append("\(doctor.skipped) skip") }
 
         var rows = top.map { check in
-            let contradicted = liveHealthContradicts(check)
+            let reason = doctorCheckStaleReason(check)
+            let detail: String
+            if reason == "destination removed" {
+                detail = check.detail.isEmpty ? "(\(reason))" : "\(check.detail) (\(reason))"
+            } else if !reason.isEmpty, !check.detail.isEmpty {
+                detail = "\(check.detail) (live state OK)"
+            } else {
+                detail = check.detail
+            }
             return DoctorBoxState.CheckRow(
-                badge: contradicted ? "STALE" : check.status.uppercased(),
+                badge: reason.isEmpty ? check.status.uppercased() : "STALE",
                 label: check.label,
-                detail: contradicted && !check.detail.isEmpty ? "\(check.detail) (live state OK)" : check.detail,
-                stale: contradicted
+                detail: detail,
+                stale: !reason.isEmpty
             )
         }
         if let registrationCheck { rows.append(registrationCheck) }
+
+        var outcome = doctor.outcomeState()
+        var stale = doctor.isStale()
+        var note = ""
+        if doctorFailedOnlyStale(staleFailures: staleFailures, effectiveFailed: effectiveFailed) {
+            // The only failures are ones /health now contradicts, so the run
+            // is out of date, not failed.
+            outcome = "stale"
+        }
+        var allGreen = rows.isEmpty && ["", "healthy"].contains(outcome)
+        if allGreen, !gatewayReachable {
+            // A passing run from before the gateway stopped must not read
+            // "All checks passing" beside an offline gateway.
+            outcome = "stale"
+            stale = true
+            allGreen = false
+            note = "The gateway stopped after this run."
+        }
         return DoctorBoxState(
             empty: false,
             summaryParts: parts,
             ageLabel: doctor.ageLabel(),
-            stale: doctor.isStale(),
+            stale: stale,
             checks: rows,
-            allGreen: rows.isEmpty
+            allGreen: allGreen,
+            runOutcome: outcome,
+            repairSummaryParts: doctor.repairSummaryParts,
+            note: note
         )
     }
 
@@ -2380,10 +2973,23 @@ final class AppState {
             + extras.sorted { $0.lowercased() < $1.lowercased() }
             + unmanaged.sorted()
 
-        let gatewayState = (health.subsystem("gateway")?.state ?? "").trimmingCharacters(in: .whitespaces)
+        // The gateway runs every connector in one process, so its own
+        // availability stands in for a connector it publishes no row for;
+        // with the gateway stopped the row says so instead of "unknown"
+        // (tui/app.py::_overview_connector_rows, GAP-2586).
+        let availability = gatewayAvailability.state
         let fallbackStatus = !gatewayReachable
-            ? "unknown"
-            : (gatewayState.lowercased() == "running" ? "active" : (gatewayState.nonEmpty ?? "unknown"))
+            ? "offline"
+            : (availability == "running" ? "active" : availability)
+        // tui/app.py::_connector_alert_count: with the runtime's canonical
+        // alert list loaded, ALERTS is what that connector's Alerts scope
+        // lists, not the count of warned hook calls.
+        let canonicalAlerts = installedRuntimeVersion?.hasPrefix("1.") == true
+        func alertCount(_ name: String, fallback: Int) -> Int {
+            guard canonicalAlerts else { return fallback }
+            let wanted = name.trimmingCharacters(in: .whitespaces).lowercased()
+            return unackedAlerts.filter { $0.connectorName.trimmingCharacters(in: .whitespaces).lowercased() == wanted }.count
+        }
         return roster.map { name in
             let lower = name.lowercased()
             if let candidate = candidatesByName[ConnectorOnboarding.normalizedConnector(name)] {
@@ -2408,6 +3014,7 @@ final class AppState {
             // fallback whose status is "unknown" (TUI health=None semantics).
             if gatewayReachable, var row = health.connectors.first(where: { $0.name.lowercased() == lower }) {
                 if disabled { row.state = "disabled" }
+                row.alerts = alertCount(name, fallback: row.alerts)
                 return row
             }
             // TUI Tier 2: all-time totals; windowed cache only as a last
@@ -2418,20 +3025,29 @@ final class AppState {
             // /health connector object — overlay its live state/counters
             // (only while the gateway answers; see above).
             if gatewayReachable, let primary = health.primaryConnector, primary.name.lowercased() == lower {
-                var calls = primary.requests
-                if calls == 0 { calls = stats?.hookCalls ?? 0 }
-                var blocks = primary.toolBlocks + primary.subprocessBlocks
-                if blocks == 0 { blocks = stats?.blocks ?? 0 }
+                // Persisted totals first; the live counters only when the
+                // audit store cannot give them (an older schema).
+                var calls = stats?.hookCalls ?? 0
+                var blocks = stats?.blocks ?? 0
+                if !hookCallStats.available {
+                    if primary.requests > 0 { calls = primary.requests }
+                    if primary.toolBlocks + primary.subprocessBlocks > 0 { blocks = primary.toolBlocks + primary.subprocessBlocks }
+                }
                 return ConnectorHealth(
                     name: name,
                     mode: connectorValue(config.connectorModes, for: name)?.nonEmpty ?? config.guardrailMode ?? "observe",
                     rulePack: connectorValue(config.connectorRulePacks, for: name)?.nonEmpty ?? "default",
-                    lastActivity: stats?.lastActivity,
+                    lastActivity: [stats?.lastActivity, primary.lastActivityAt].compactMap { $0 }.max(),
                     calls: calls,
                     blocks: blocks,
-                    alerts: stats?.alerts ?? 0,
+                    alerts: alertCount(name, fallback: stats?.alerts ?? 0),
                     state: disabled ? "disabled" : primary.state,
-                    since: primary.since
+                    since: primary.since,
+                    requests: primary.requests,
+                    toolBlocks: primary.toolBlocks,
+                    subprocessBlocks: primary.subprocessBlocks,
+                    liveLastActivity: primary.lastActivityAt,
+                    coworkRequests: primary.coworkRequests
                 )
             }
             return ConnectorHealth(
@@ -2441,7 +3057,7 @@ final class AppState {
                 lastActivity: stats?.lastActivity,
                 calls: stats?.hookCalls ?? 0,
                 blocks: stats?.blocks ?? 0,
-                alerts: stats?.alerts ?? 0,
+                alerts: alertCount(name, fallback: stats?.alerts ?? 0),
                 state: disabled ? "disabled" : fallbackStatus,
                 since: nil
             )
@@ -2530,10 +3146,27 @@ final class AppState {
             .init(label: "Redaction", value: redaction),
             .init(label: "Human approval", value: approval),
         ]
+        if let cowork = coworkLine(for: name) {
+            rows.append(.init(label: "Cowork", value: cowork))
+        }
         if let env = config.environment?.nonEmpty {
             rows.append(.init(label: "Environment", value: "\(env) (global)"))
         }
         return rows
+    }
+
+    /// overview_state.py::cowork_line — the Cowork row of the Claude Code
+    /// connector, from /health. Claude Cowork runs Claude Desktop's bundled
+    /// Claude Code engine, which runs the hooks DefenseClaw installed, so its
+    /// events reach the claudecode connector. nil for any other connector or
+    /// when the gateway reports no claudecode row.
+    func coworkLine(for connector: String) -> String? {
+        guard gatewayReachable, ConnectorOnboarding.normalizedConnector(connector) == "claudecode",
+              let row = health.connectors.first(where: { $0.name.trimmingCharacters(in: .whitespaces).lowercased() == "claudecode" })
+        else { return nil }
+        guard row.coworkRequests > 0 else { return "no Cowork event since the gateway started" }
+        let last = row.coworkLastActivity.map { DCDates.relative($0) } ?? "unknown"
+        return "\(row.coworkRequests) event(s) since the gateway started, last \(last)"
     }
 
     /// Mirrors the TUI's `_policy_posture`.
@@ -2607,19 +3240,41 @@ final class AppState {
     /// and Findings narrow to alert rows attributed to that connector.
     var scopedEnforcementMetrics: OverviewEnforcementMetrics {
         guard !connectorFilter.isEmpty else { return overviewEnforcementMetrics }
-        let row = health.connectors.first { $0.name.lowercased() == connectorFilter.lowercased() }
-        // No live health row (gateway offline / older gateway): fall back to
-        // the pulse-cached audit stats, like the TUI's audit-derived scope
-        // breakdown.
-        let fallback = connectorStatsCache.first { $0.key.lowercased() == connectorFilter.lowercased() }?.value
-        return OverviewEnforcementMetrics(
-            hookCalls: row?.calls ?? fallback?.hookCalls ?? 0,
-            blocks: row?.blocks ?? fallback?.blocks ?? 0,
+        var metrics = OverviewEnforcementMetrics(
             findings: unackedAlerts.filter {
                 $0.severity > .info && connectorFilterAllows($0.connectorName)
             }.count,
             updatedAt: overviewEnforcementMetrics.updatedAt
         )
+        if hookCallStats.available {
+            // The selected connector's persisted totals, as the unfiltered
+            // tile shows the roster's (tui/app.py::_overview_metric_data).
+            let totals = hookCallStats.totals(scope: [connectorFilter])
+            metrics.hookCalls = totals.calls
+            metrics.blocks = totals.blocked
+            metrics.allowed = totals.allowed
+            metrics.warned = totals.warned
+            metrics.allTime = true
+            return metrics
+        }
+        let row = health.connectors.first { $0.name.lowercased() == connectorFilter.lowercased() }
+        // No live health row (gateway offline / older gateway): fall back to
+        // the pulse-cached audit stats, like the TUI's audit-derived scope
+        // breakdown.
+        let fallback = connectorStatsCache.first { $0.key.lowercased() == connectorFilter.lowercased() }?.value
+        metrics.hookCalls = row?.calls ?? fallback?.hookCalls ?? 0
+        metrics.blocks = row?.blocks ?? fallback?.blocks ?? 0
+        return metrics
+    }
+
+    /// Hook calls counted outside the Overview's connector scope ("outside
+    /// roster N" on the unfiltered multi-connector tile): rows of connectors
+    /// no longer rostered, or rows no connector could be attributed to.
+    var hookCallsOutsideRoster: Int {
+        guard hookCallStats.available, connectorFilter.isEmpty else { return 0 }
+        let roster = activeConnectorNames
+        guard roster.count > 1 else { return 0 }
+        return max(hookCallStats.totals().calls - hookCallStats.totals(scope: roster).calls, 0)
     }
 
     /// The filtered SCANNERS box's "policy" context row: "{mode} · {rule pack}"
@@ -2819,6 +3474,30 @@ final class AppState {
 
     private func connectorIsDisabled(_ name: String) -> Bool {
         config.connectorDisabled.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    /// tui/app.py notify_toast: the result of a menu action (copy, export,
+    /// diagnose…), shown in the main window. macOS presents no banner for
+    /// the frontmost app, so while the app is active the toast is the only
+    /// visible feedback; with no window to show it in, a system
+    /// notification carries the same text.
+    func toast(_ level: AppToast.Level, _ message: String, title: String = "DefenseClaw") {
+        let toast = AppToast(level: level, message: message)
+        toasts = AppToast.stack(toasts, adding: toast)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(level.lifetime))
+            self?.dismissToast(toast)
+        }
+        let windowVisible = NSApp.windows.contains {
+            $0.isVisible && !$0.isMiniaturized && $0.identifier?.rawValue.contains("main") == true
+        }
+        if !NSApp.isActive || !windowVisible {
+            notify(title: title, body: message, id: "toast-\(toast.id.uuidString)")
+        }
+    }
+
+    func dismissToast(_ toast: AppToast) {
+        toasts.removeAll { $0.id == toast.id }
     }
 
     private func notify(title: String, body: String, id: String) {

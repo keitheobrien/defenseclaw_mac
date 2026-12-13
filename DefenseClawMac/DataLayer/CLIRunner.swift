@@ -1046,10 +1046,14 @@ actor CLIRunner {
             let setting = binaryName == "defenseclaw" ? " Set its path in Settings ▸ Connection." : ""
             return CLIResult(exitCode: 127, output: "\(binaryName) binary not found.\(setting)")
         }
-        if arguments.first == "upgrade", !arguments.contains("--help"), !arguments.contains("-h"),
+        // `rollback` (runtime 1.0.12+) restores the install the last upgrade
+        // replaced: like `upgrade` it swaps the binaries and restarts the
+        // gateway, so it takes the same exclusive, agent-checked path.
+        if let verb = arguments.first, ["upgrade", "rollback"].contains(verb),
+           !arguments.contains("--help"), !arguments.contains("-h"),
            binary == locateBinary(named: "defenseclaw") {
             guard mutation, installationContext.permitsMutation else {
-                return CLIResult(exitCode: 77, output: "Runtime upgrade requires an explicitly mutable installation operation.\n")
+                return CLIResult(exitCode: 77, output: "Runtime \(verb) requires an explicitly mutable installation operation.\n")
             }
             return await runRuntimeUpgrade(binary: binary, arguments: arguments, stopOpenCode: stopOpenCodeForUpgrade,
                 standardInput: standardInput, environment: environment,

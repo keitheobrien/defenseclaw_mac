@@ -23,6 +23,12 @@ import Foundation
 @main
 struct ConfigEditorContractTests {
     static func main() {
+        // The script feeds the save script to a read-only harness that runs
+        // it against the installed runtime with load/save stubbed.
+        if CommandLine.arguments.contains("--print-save-script") {
+            print(ConfigEditorSave.script)
+            return
+        }
         expect(ConfigEditorCatalog.connectors == ["openclaw", "zeptoclaw", "codex", "claudecode", "hermes", "cursor", "devin", "copilot", "antigravity", "opencode", "amp", "kiro"],
                "offline connector choices match runtime 1.0.5")
         decisionModelFieldsValidateLikeTheRuntime()
@@ -34,7 +40,129 @@ struct ConfigEditorContractTests {
         restartIsQueuedOnlyForKeysTheGatewayReadsAtStart()
         anOpenDraftSurvivesADiskGeneration()
         invalidConfigIsNamedWithItsLine()
+        restartKeysMatchTheInstalledRuntime()
+        sandboxFieldsValidateUnderEitherKeyName()
+        offlineSandboxSectionFollowsTheRuntimeAndTheFile()
+        saveReportsWhatTheRuntimeWrote()
+        fieldValidationFollowsRuntime1013()
+        offlineCatalogCoversRuntime1013Sections()
         print("Config editor contract tests passed")
+    }
+
+    /// config_writer.RESTART_KEYS: the script exports the installed runtime's
+    /// list (DEFENSECLAW_RESTART_KEYS_JSON) when a runtime is available.
+    private static func restartKeysMatchTheInstalledRuntime() {
+        // 1.0.10 listed routing key by key: the rest of routing.* reloads.
+        expect(ConfigRestartPolicy.restartRequired(["routing.context", "routing.min_confidence", "routing.budgets[0].limit_usd"]).isEmpty,
+               "routing keys the gateway reloads save without a restart")
+        expect(ConfigRestartPolicy.restartRequired(["routing.enabled", "routing.models[0].alias", "routing.classifier"])
+               == ["routing.enabled", "routing.models[0].alias", "routing.classifier"], "routing keys read at start need a restart")
+        // 1.0.12: the backend a sandbox runs on is read at start.
+        expect(ConfigRestartPolicy.restartRequired(["sandbox.backend", "sandbox.box.binary", "enterprise.sandbox.openshell.version"])
+               == ["sandbox.backend", "sandbox.box.binary", "enterprise.sandbox.openshell.version"], "sandbox backend keys need a restart")
+        expect(ConfigRestartPolicy.restartRequired(["sandbox.enabled", "sandbox.egress.unblocked", "sandbox.openshell.binary"]).isEmpty,
+               "other sandbox keys save without a restart")
+        expect(ConfigRestartPolicy.restartRequired(["fleet.auto_register", "fleet.verdict_cache_size", "enterprise.cowork_vm_sensor.enabled"]).count == 3,
+               "1.0.13 fleet and Cowork sensor keys need a restart")
+        guard let raw = ProcessInfo.processInfo.environment["DEFENSECLAW_RESTART_KEYS_JSON"],
+              let data = raw.data(using: .utf8),
+              let runtimeKeys = try? JSONSerialization.jsonObject(with: data) as? [String] else {
+            print("  (installed-runtime RESTART_KEYS comparison skipped)")
+            return
+        }
+        expect(ConfigRestartPolicy.restartKeys == runtimeKeys,
+               "restartKeys must equal the installed runtime's config_writer.RESTART_KEYS; runtime-only: "
+                   + "\(runtimeKeys.filter { !ConfigRestartPolicy.restartKeys.contains($0) }), "
+                   + "app-only: \(ConfigRestartPolicy.restartKeys.filter { !runtimeKeys.contains($0) })")
+        print("  (compared with the installed runtime's RESTART_KEYS)")
+    }
+
+    /// setup_state._validate_openshell_field: the same rules whether the
+    /// catalog names a key `openshell.*` (runtime 1.0.11) or `sandbox.*`
+    /// (1.0.12+).
+    private static func sandboxFieldsValidateUnderEitherKeyName() {
+        func check(_ key: String, _ value: String, kind: ConfigEditorField.Kind = .string) -> ConfigFieldValidation.Result {
+            ConfigFieldValidation.validate(ConfigEditorField(label: key, key: key, kind: kind), value: value)
+        }
+        for key in ["sandbox.ingress_port", "openshell.ingress_port", "sandbox.openshell.egress_port", "openshell.egress_port"] {
+            expect(!check(key, "0", kind: .int).isError, "\(key): 0 derives the port")
+            expect(!check(key, "18971", kind: .int).isError, "\(key): a port")
+            expect(check(key, "70000", kind: .int).message == "port must be 0 (derived) or between 1 and 65535", "\(key): out of range")
+            expect(check(key, "x", kind: .int).isError, "\(key): not a number")
+        }
+        expect(check("gateway.api_port", "0", kind: .int).isError, "an ordinary port still refuses 0")
+        for key in ["sandbox.workdir.undo_ignored.max_mb", "openshell.workdir.undo_ignored.max_mb"] {
+            expect(!check(key, "500", kind: .int).isError && check(key, "-1", kind: .int).isError, "\(key): zero or greater")
+            expect(check(key, "1048577", kind: .int).message == "at most 1048576 MB", "\(key): capped")
+        }
+        for key in ["sandbox.mcp.host_ports", "openshell.egress.ports"] {
+            expect(!check(key, "8080, 9090").isError && !check(key, "").isError, "\(key): a port list")
+            expect(check(key, "8080,x").message == "'x' is not a port between 1 and 65535", "\(key): a bad entry is named")
+            expect(check(key, "0").isError && check(key, "65536").isError, "\(key): range")
+        }
+        expect(!check("sandbox.resources.cpu", "2").isError && !check("sandbox.resources.cpu", "1.5").isError
+               && !check("openshell.resources.cpu", "500m").isError && check("sandbox.resources.cpu", "two").isError, "CPU is cores or millicores")
+        expect(!check("sandbox.resources.memory", "4Gi").isError && !check("openshell.resources.memory", "512Mi").isError
+               && check("sandbox.resources.memory", "4 gigs").isError, "memory takes a suffix")
+        expect(!check("sandbox.harnesses", "claudecode, codex").isError && check("sandbox.harnesses", "claudecode, codex").severity.isEmpty,
+               "known harnesses pass")
+        expect(check("sandbox.harnesses", "claude, kirocli, cursor-agent").severity.isEmpty, "a command or a display name without spaces resolves")
+        expect(check("sandbox.harnesses", "Kiro CLI").isError, "a name with a space is malformed, as the gateway reads it")
+        expect(check("openshell.harnesses", "claudecode, mystery").severity == "warning", "an unknown harness is a warning, never a blocked save")
+        expect(check("sandbox.harnesses", "bad name!").isError, "a malformed name is refused")
+        expect(!check("sandbox.workdir.undo_ignored.dirs", "node_modules, .venv").isError
+               && check("sandbox.workdir.undo_ignored.dirs", ".git").isError
+               && check("openshell.workdir.undo_ignored.dirs", "a/b").isError, "undo-ignored directory names")
+        expect(ConfigFieldValidation.resolveSandboxHarness("Claude-Code") == "claudecode"
+               && ConfigFieldValidation.resolveSandboxHarness("githubcopilotcli") == "copilot"
+               && ConfigFieldValidation.resolveSandboxHarness("nope") == nil, "resolve_harness")
+    }
+
+    /// The offline sandbox section names keys the way the installed runtime's
+    /// writer takes them, and reads values from the block the file's
+    /// config_version keeps them in.
+    private static func offlineSandboxSectionFollowsTheRuntimeAndTheFile() {
+        let v9 = MiniYAML.parse("""
+            config_version: 9
+            openshell:
+              enabled: true
+              binary: /opt/bin/openshell
+              wrappers:
+                - claudecode
+              admin:
+                allow_yolo: false
+                locked:
+                  - resources
+            """)
+        let current = ConfigEditorCatalog.openShellSection(config: v9, runtimeVersion: "1.0.13")
+        let keys = current.fields.map(\.key)
+        expect(keys.contains("sandbox.enabled") && keys.contains("sandbox.openshell.binary")
+               && keys.contains("sandbox.openshell.trusted_ca_bundle"), "1.0.12+ takes config_version 10 key names")
+        expect(!keys.contains { $0.hasPrefix("openshell.") }, "no retired key name is offered to a current runtime")
+        expect(!keys.contains { $0.contains("middleware") }, "the retired middleware switch is gone")
+        expect(v9.catalogValue("sandbox.enabled")?.bool == true && v9.catalogValue("sandbox.openshell.binary")?.string == "/opt/bin/openshell",
+               "values are read from the openshell: block of a config_version 9 file")
+        expect(v9.catalogValue("openshell.enabled")?.bool == true, "an old catalog key reads the same value")
+        expect(v9.catalogValue("guardrail.mode") == nil && v9.catalogValue("config_version")?.string == "9", "other keys are plain paths")
+        let yolo = current.fields.first { $0.key == "sandbox.yolo" }
+        expect(yolo?.kind == .header && yolo?.headerValue.contains("skip-permissions mode is not allowed") == true, "admin locks read sandbox.admin from either block")
+        let cpu = current.fields.first { $0.key == "sandbox.resources.cpu" }
+        expect(cpu?.headerValue.contains("openshell.admin.locked: resources") == true, "the lock names the admin block as the file spells it")
+        let wrappers = current.fields.first { $0.key == "sandbox.wrappers" }
+        expect(wrappers?.headerValue.hasPrefix("claudecode") == true, "shell wrappers show what is configured")
+
+        let legacy = ConfigEditorCatalog.openShellSection(config: v9, runtimeVersion: "1.0.11")
+        let legacyKeys = legacy.fields.map(\.key)
+        expect(legacyKeys.contains("openshell.enabled") && legacyKeys.contains("openshell.binary") && legacyKeys.contains("openshell.egress_port"),
+               "runtime 1.0.11 is given the openshell.* names its writer knows")
+        expect(!legacyKeys.contains { $0.hasPrefix("sandbox.") }, "and no name it does not know")
+        expect(legacy.fields.count == current.fields.count, "every key has a config_version 9 name")
+
+        let v10 = MiniYAML.parse("config_version: 10\nsandbox:\n  enabled: true\n  openshell:\n    binary: /opt/bin/openshell\n")
+        expect(v10.catalogValue("sandbox.openshell.binary")?.string == "/opt/bin/openshell" && v10.catalogValue("sandbox.enabled")?.bool == true,
+               "a config_version 10 file reads the sandbox: block")
+        let all = ConfigEditorCatalog.sections(activeConnectors: ["codex"], config: v10, runtimeVersion: "1.0.13")
+        expect(all.contains { $0.name == "OpenShell Sandboxes" }, "the full offline catalog includes the sandbox section")
     }
 
     private static func decisionModelFieldsValidateLikeTheRuntime() {
@@ -241,6 +369,111 @@ struct ConfigEditorContractTests {
         expect(ConfigValidation.invalidConfigSummary(fileName: "config.yaml", exitCode: 127, output: "defenseclaw binary not found.") == nil, "no CLI, no verdict")
         expect(ConfigValidation.invalidConfigSummary(fileName: "config.yaml", exitCode: 1, output: "parse error: the file is not valid UTF-8 text")
                == "config.yaml is invalid; run defenseclaw config validate", "no line when the runtime names none")
+    }
+
+    /// ConfigEditorSave: the result line of the runtime-side save, and when
+    /// a restart is queued (tui/app.py _save_setup_config).
+    private static func saveReportsWhatTheRuntimeWrote() {
+        let script = ConfigEditorSave.script
+        for required in ["is_python_modeled", "check_saveable", "apply_config_field", "current_actor(ACTOR_PREFIX_TUI)",
+                         "record_config_save", "mask_config_value", "restart_required", "json.load(sys.stdin)",
+                         "config saved in the Mac app", "not saved: runtime does not model "] {
+            expect(script.contains(required), "the save script uses the runtime's \(required)")
+        }
+        // The guard runs before anything is applied or saved.
+        let guardIndex = script.range(of: "is_python_modeled")!.lowerBound
+        let applyIndex = script.range(of: "setup_state.apply_config_field(")!.lowerBound
+        let saveIndex = script.range(of: "cfg.save(")!.lowerBound
+        expect(guardIndex < applyIndex && applyIndex < saveIndex, "unmodelled keys are refused before apply and save")
+        expect(!script.contains("sys.argv"), "values travel on stdin only")
+
+        let output = """
+        /venv/lib/python/site.py:1: UserWarning: noise
+        \(ConfigEditorSave.sentinel){"applied": 2, "restart_required": ["gateway.api_port"], "audit_recorded": true}
+        applied 2 change(s) to config.yaml
+        """
+        let outcome = ConfigEditorSave.outcome(from: output)
+        expect(outcome == .init(applied: 2, restartRequired: ["gateway.api_port"], auditRecorded: true), "the result line parses")
+        let hot = ConfigEditorSave.outcome(from: "\(ConfigEditorSave.sentinel){\"applied\": 1, \"restart_required\": [], \"audit_recorded\": false}")
+        expect(hot?.restartRequired == [] && hot?.auditRecorded == false, "an empty restart list is reported as such")
+        let legacy = ConfigEditorSave.outcome(from: "\(ConfigEditorSave.sentinel){\"applied\": 1, \"restart_required\": null, \"audit_recorded\": null}")
+        expect(legacy?.restartRequired == nil && legacy?.auditRecorded == nil, "a runtime that reports nothing parses as unknown")
+        expect(ConfigEditorSave.outcome(from: "applied 1 change(s) to config.yaml") == nil, "no result line, no outcome")
+
+        expect(ConfigEditorSave.queuesRestart(outcome: outcome, secureClient: false, predicted: false), "runtime-named restart keys queue a restart")
+        expect(!ConfigEditorSave.queuesRestart(outcome: hot, secureClient: false, predicted: true), "the runtime's empty list overrides the app's guess")
+        expect(ConfigEditorSave.queuesRestart(outcome: hot, secureClient: true, predicted: false), "a Secure Client host always queues")
+        expect(ConfigEditorSave.queuesRestart(outcome: legacy, secureClient: false, predicted: true)
+               && !ConfigEditorSave.queuesRestart(outcome: nil, secureClient: false, predicted: false), "without a runtime answer the app's list decides")
+        expect(ConfigEditorSave.refusal(from: "warning\nnot saved: runtime does not model openshell.enabled\n")
+               == "not saved: runtime does not model openshell.enabled", "the refusal line is surfaced")
+        expect(ConfigEditorSave.payload(["b": "2", "a": "1"]) == "{\"a\":\"1\",\"b\":\"2\"}", "the stdin payload is the changed keys")
+    }
+
+    /// setup_state.validate_config_field at runtime 1.0.13.
+    private static func fieldValidationFollowsRuntime1013() {
+        func check(_ key: String, _ value: String, label: String? = nil, kind: ConfigEditorField.Kind = .string) -> ConfigFieldValidation.Result {
+            ConfigFieldValidation.validate(ConfigEditorField(label: label ?? key, key: key, kind: kind), value: value)
+        }
+        expect(check("routing.min_confidence", "0.8").severity.isEmpty && check("routing.min_confidence", "1.2").isError
+               && check("routing.min_confidence", "high").message == "expected a number", "routing.min_confidence is a 0-1 fraction")
+        expect(check("decision_model.block_risk_score", "1.5").severity.isEmpty && check("decision_model.block_risk_score", "2.5").isError
+               && check("decision_model.block_risk_score", "2.5").message == "must be between 0 and 2", "block_risk_score is a 0-2 score")
+        expect(check("decision_model.timeout", "31").message == "must be between 0 and 30", "timeouts keep their 30 second bound")
+        // looks_like_secret_value / looks_like_key_shape.
+        for secret in ["sk-abc", "ghp_token", "AKIAABCDEFGHIJKLMNOP", "Bearer abc", "-----BEGIN PRIVATE KEY-----",
+                       "aaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbb.cc", "0123456789abcdef0123456789abcdef"] {
+            expect(ConfigFieldValidation.looksLikeSecretValue(secret), "\(secret.prefix(12)) looks like a secret")
+        }
+        for plain in ["", "DEFENSECLAW_LLM_KEY", "ASIA_PACIFIC_KEY", "AKIA_ROTATED_KEY", "claude-haiku-4-5",
+                      "A_VERY_LONG_ENVIRONMENT_VARIABLE_NAME_OVER_32"] {
+            expect(!ConfigFieldValidation.looksLikeSecretValue(plain), "\(plain) is not a secret")
+        }
+        expect(check("llm.api_key_env", "sk-live-secret").severity == "warning" && check("llm.api_key_env", "lower_case").isError
+               && check("llm.api_key_env", "OPENAI_API_KEY").severity.isEmpty, "env var NAME rows refuse values")
+        expect(check("scanners.x.key", "lower_case", label: "VirusTotal Key Env").isError, "a label that names an env var counts")
+        expect(check("gateway.device_key_file", "sk-live-secret").severity.isEmpty, "a plain row takes any text")
+        expect(check("webhooks.secret_note", "0123456789abcdef0123456789abcdef").message == "secret-like value will be saved inline",
+               "a secret typed into a plain secret-named row warns")
+        expect(check("llm.api_key", "sk-live-secret", kind: .password).severity.isEmpty, "a password row is the place for a secret")
+        expect(ConfigEditorField(label: "Password", key: "x").secret && ConfigEditorField(label: "x", key: "aws.access_key").secret
+               && ConfigEditorField(label: "x", key: "tls.private_key").secret && !ConfigEditorField(label: "Model", key: "llm.model").secret,
+               "the runtime's secret-name markers mask the diff")
+    }
+
+    /// The offline fallback names what runtime 1.0.13's catalog names.
+    private static func offlineCatalogCoversRuntime1013Sections() {
+        let sections = ConfigEditorCatalog.sections(activeConnectors: ["codex"], config: .mapping([:]), runtimeVersion: "1.0.13")
+        func keys(_ name: String) -> [String] { sections.first { $0.name == name }?.fields.map(\.key) ?? [] }
+        expect(keys("Routing") == ["routing.enabled", "routing.classifier", "routing.default_alias", "routing.min_confidence",
+                                   "routing.on_classifier_error", "routing.allow_user_override"], "Routing section")
+        let routing = sections.first { $0.name == "Routing" }!
+        expect(routing.fields.filter(\.interactive).map(\.key) == ["routing.min_confidence", "routing.on_classifier_error", "routing.allow_user_override"],
+               "only the routing scalars the gateway reloads are editable")
+        expect(keys("Tokenomics").count == 5 && sections.first { $0.name == "Tokenomics" }!.fields.allSatisfy { !$0.interactive },
+               "Tokenomics is read-only")
+        expect(keys("Guardrail").contains("guardrail.block_at") && keys("Guardrail").contains("guardrail.alert_at"), "guardrail levels")
+        expect(keys("Decision Model").contains("decision_model.protocol") && keys("Decision Model").contains("decision_model.block_risk_score"),
+               "decision model protocol and risk score")
+        let names = sections.map(\.name)
+        expect(names.firstIndex(of: "Observability")! < names.firstIndex(of: "Routing")!
+               && names.firstIndex(of: "Tokenomics")! < names.firstIndex(of: "Webhooks")!, "sections keep the runtime's order")
+        // A runtime older than a row never sees it offered.
+        func offline(_ version: String?) -> [String] {
+            ConfigEditorCatalog.sections(activeConnectors: ["codex"], config: .mapping([:]), runtimeVersion: version).flatMap(\.fields).map(\.key)
+        }
+        let before1010 = offline("1.0.9")
+        expect(before1010.contains("guardrail.block_at") && !before1010.contains("routing.min_confidence")
+               && !before1010.contains("decision_model.protocol") && !before1010.contains("decision_model.block_risk_score")
+               && !before1010.contains("observability.tokenomics.enabled") && before1010.contains("decision_model.block_threshold"),
+               "runtime 1.0.9 has guardrail levels, not routing or the decision protocol")
+        let legacy = offline("0.8.10")
+        expect(!legacy.contains("guardrail.block_at") && !legacy.contains("routing.min_confidence"), "runtime 0.8.10 has neither")
+        expect(offline(nil).contains("routing.min_confidence") && offline("1.0.10").contains("decision_model.protocol"),
+               "an unknown runtime is taken as current; 1.0.10 has them")
+        expect(ConfigEditorCatalog.runtime("1.0.13", atLeast: [1, 0, 10]) && !ConfigEditorCatalog.runtime("1.0.9", atLeast: [1, 0, 10])
+               && ConfigEditorCatalog.runtime("1.1.0-rc1", atLeast: [1, 0, 10]) && ConfigEditorCatalog.runtime("garbage", atLeast: [1, 0, 0]),
+               "version comparison")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ label: String) {

@@ -28,7 +28,30 @@ struct CLICancellationTests {
         await inheritedPipeDoesNotHoldRunOpen()
         await standardInputIsWrittenAndClosed()
         cancelledResultIsNotSuccessful()
+        rerunPlanKeepsNothingSecret()
         print("CLICancellationTests passed")
+    }
+
+    /// Activity "Run Again" (the TUI's `!`): only a run whose argv is the
+    /// whole of what ran, with nothing secret in it, keeps a rerun plan.
+    private static func rerunPlanKeepsNothingSecret() {
+        func plan(_ arguments: [String], binary: String = "defenseclaw", mutation: Bool = false,
+                  stdin: Bool = false, env: Bool = false, summarized: Bool = false) -> CommandActivityEntry.Rerun? {
+            CommandActivityEntry.Rerun.plan(
+                binary: binary, arguments: arguments, mutation: mutation,
+                hasStandardInput: stdin, hasEnvironment: env, summarizedOutput: summarized
+            )
+        }
+        expect(plan(["status"]) == .init(binary: "defenseclaw", arguments: ["status"], mutation: false), "a plain read repeats as it ran")
+        expect(plan(["skill", "block", "--", "x"], mutation: true)?.mutation == true, "a mutation keeps its mutation mark")
+        expect(plan(["keys", "set", "OPENAI_API_KEY", "--value-stdin"], mutation: true, stdin: true) == nil, "a value on stdin is never kept")
+        expect(plan(["setup", "observability", "add", "otlp"], mutation: true, env: true) == nil, "child-environment values are never kept")
+        expect(plan(["setup", "webhook", "add", "slack", "--token", "abc"], mutation: true) == nil, "a secret flag in argv is never kept")
+        expect(plan(["sandbox", "run", "--env", "TOKEN=abc", "claude"], mutation: true) == nil, "anything the Activity line redacts is never kept")
+        expect(plan(["doctor"], summarized: true) == nil, "a summarized run has no output to compare a rerun with")
+        expect(plan(["upgrade", "--yes"], mutation: true) == nil && plan(["rollback", "--yes"], mutation: true) == nil,
+               "upgrade and rollback keep to their guarded flows")
+        expect(plan([]) == nil, "nothing to repeat")
     }
 
     @MainActor

@@ -36,8 +36,10 @@ struct AIRuntimeView: View {
 
     private var loading: Bool { activeLoadID != nil }
     private var enabling: Bool { activeEnableID != nil }
+    /// Offered while Enable Runtime would change config: the runtime is off,
+    /// or a user-level plane is not selected (runtime_state.needs_enable).
     private var canOfferEnable: Bool {
-        loaded && !unsupported && !snapshot.enabled
+        loaded && !unsupported && snapshot.needsEnable
             && appState.runtimeDiscoveryCommands?.contains("enable") == true
     }
 
@@ -143,8 +145,8 @@ struct AIRuntimeView: View {
                 }
                 .disabled(enabling || scanning || appState.scanInFlight || loading || error != nil
                           || !appState.gatewayReachable || !appState.installationMutationsAllowed)
-                .help("Enable the configured runtime planes and restart the gateway. "
-                      + "The optional host plane needs elevated permissions.")
+                .help("Enable the user-level inference and egress planes and restart the gateway. "
+                      + "The host plane stays an explicit opt-in.")
             }
             Button {
                 Task { await load() }
@@ -227,6 +229,11 @@ struct AIRuntimeView: View {
             }
             ForEach(Array(snapshot.degradedReasons.enumerated()), id: \.offset) { _, reason in
                 Text(reason).font(.caption2).foregroundStyle(.secondary)
+            }
+            // Plane D (runtime 1.0.13): the CLI's coverage line
+            // (cmd_agent._render_coverage), shown only when the gateway reports it.
+            if let visibility = snapshot.runtimeVisibility {
+                Text(visibility.summary).font(.caption2).foregroundStyle(.secondary)
             }
             if snapshot.connectionsObserved > 0, snapshot.unattributedShare >= 0.5 {
                 Text("\(Int(snapshot.unattributedShare * 100))% of connections could not be attributed to a process. "
@@ -506,7 +513,7 @@ struct AIRuntimeView: View {
             }
             let result = await appState.runCommand(
                 title: "Enable AI Runtime",
-                arguments: ["agent", "discovery", "runtime", "enable", "--yes"],
+                arguments: AIRuntimeCommands.enable,
                 mutation: true,
                 category: "setup",
                 origin: "AI Runtime",

@@ -101,7 +101,7 @@ struct MenuBarPopover: View {
             enforcementRow(
                 "Hook Calls",
                 value: metrics.hookCalls,
-                detail: "latest 500 audit events",
+                detail: metrics.hookCallsCaption.lowercased(),
                 tint: Cisco.blue,
                 progress: activityProgress(metrics.hookCalls)
             ) {
@@ -111,7 +111,7 @@ struct MenuBarPopover: View {
             enforcementRow(
                 "Blocks",
                 value: metrics.blocks,
-                detail: "latest 500 decisions · \(blockRateText(blocks: metrics.blocks, hookCalls: metrics.hookCalls))",
+                detail: "\(metrics.blocksCaption.lowercased()) · \(blockRateText(blocks: metrics.blocks, hookCalls: metrics.hookCalls))",
                 tint: Cisco.red,
                 progress: blockProgress(blocks: metrics.blocks, hookCalls: metrics.hookCalls)
             ) {
@@ -216,13 +216,18 @@ struct MenuBarPopover: View {
         let rulePack = appState.config.connectorRulePacks.first {
             $0.key.caseInsensitiveCompare(primary.name) == .orderedSame
         }?.value ?? "default"
+        // Persisted totals when the audit store has them, as on Overview;
+        // the live counters of this gateway session otherwise.
+        let persisted = appState.hookCallStats.available
+            ? appState.hookCallStats.connectors[primary.name.trimmingCharacters(in: .whitespaces).lowercased()]
+            : nil
         return [ConnectorHealth(
             name: primary.name,
             mode: mode,
             rulePack: rulePack,
-            lastActivity: primary.since,
-            calls: primary.requests,
-            blocks: primary.toolBlocks + primary.subprocessBlocks,
+            lastActivity: primary.lastActivityAt ?? primary.since,
+            calls: persisted?.calls ?? primary.requests,
+            blocks: persisted?.blocked ?? (primary.toolBlocks + primary.subprocessBlocks),
             alerts: 0,
             state: primary.state,
             since: primary.since
@@ -311,14 +316,17 @@ struct MenuBarPopover: View {
         }
     }
 
-    /// Same consequence the Alerts panel confirms (spec §15.5): audit rows
-    /// clear whole severity classes through the CLI. Confirmed inline because
-    /// a dialog would dismiss the menu bar window.
+    /// Same consequence the Alerts panel confirms: on a 1.x runtime exactly
+    /// the loaded alerts are acknowledged by ID (`defenseclaw alerts
+    /// acknowledge --id …`); an older runtime selects by severity class.
+    /// Confirmed inline because a dialog would dismiss the menu bar window.
     private var ackAllConfirmation: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Acknowledge all \(appState.unackedAlerts.count) alerts?")
                 .font(.callout.weight(.semibold))
-            Text("DefenseClaw acknowledges entire severity classes in the audit database. Scan and egress findings are hidden until the app relaunches.")
+            Text(appState.alertDispositionsAreExact
+                 ? "Marks the \(appState.unackedAlerts.count) loaded alerts as handled and removes them from the active list. The audit trail keeps the events; the command is recorded in Activity."
+                 : "This runtime acknowledges entire severity classes in the audit database. Scan and egress findings are hidden until the app relaunches.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

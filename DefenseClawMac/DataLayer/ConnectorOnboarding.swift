@@ -17,9 +17,19 @@
 import Foundation
 
 enum ConnectorOnboarding {
-    // First Run is hook-only. Explicit proxy setup and cleanup remain in the
-    // general Setup/command surfaces; they must never enter this init plan.
+    // Discovery is hook-only: a detected proxy connector is never registered
+    // through --observe-all or a per-connector follow-up. The one explicit
+    // choice made when nothing is detected may name a proxy, as the TUI
+    // first-run panel's Connector row does.
     private static let proxyConnectors: Set<String> = ["openclaw", "zeptoclaw"]
+
+    /// tui/panels/first_run.py CONNECTOR_CHOICES, in its order: what the
+    /// single-connector first-run choice offers. Every name is one
+    /// `defenseclaw init --connector` accepts.
+    static let firstRunConnectorChoices = [
+        "codex", "claudecode", "zeptoclaw", "openclaw", "hermes", "cursor", "devin", "copilot",
+        "antigravity", "opencode", "amp", "kiro",
+    ]
 
     static func installedConnectors(from discoveryOutput: String, supportedOrder: [String]) -> [String] {
         guard let start = discoveryOutput.firstIndex(of: "{"),
@@ -117,10 +127,13 @@ enum ConnectorOnboarding {
         var followUps: [[String]] = []
 
         if detected.isEmpty {
+            // The operator's own choice (FirstRunPanelModel.args): any
+            // connector the first-run panel offers, a proxy included. A name
+            // outside that list never reaches argv.
             let fallback = normalizedConnector(fallbackConnector)
             head += [
                 "--connector",
-                proxyConnectors.contains(fallback) ? "codex" : fallback,
+                firstRunConnectorChoices.contains(fallback) ? fallback : "codex",
                 "--profile", profile,
             ]
         } else if selected.count == detected.count {

@@ -28,6 +28,11 @@ CLANG_MODULE_CACHE_PATH="$MODULE_CACHE" xcrun swiftc \
   "$ROOT/DefenseClawMac/DataLayer/Models.swift" \
   "$ROOT/DefenseClawMac/DataLayer/SandboxModels.swift" \
   "$ROOT/DefenseClawMac/DataLayer/SandboxNotifications.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/SandboxHarnessCatalog.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/SandboxLaunch.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/SandboxManagedExplain.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/SubstrateAgents.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/CommandRegistry.swift" \
   "$ROOT/Tests/SandboxModelTests.swift" \
   -o "$BUILD_DIR/SandboxModelTests"
 

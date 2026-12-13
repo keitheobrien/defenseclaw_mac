@@ -9,6 +9,9 @@ struct RuntimeFeaturesView: View {
     var initialTab = "Routing"
     @Environment(AppState.self) private var appState
     @State private var action: RuntimeFeatureAction?
+    /// Values a row's Remove button fills in (the TUI's `d` acts on the
+    /// highlighted model, rule or budget); cleared when the sheet closes.
+    @State private var actionPrefill: [String: String] = [:]
     @State private var tab = "Routing"
     @State private var period = "7d"
     @State private var grouping = "model"
@@ -18,6 +21,12 @@ struct RuntimeFeaturesView: View {
     @State private var error = ""
     @State private var loading = false
     @State private var unappliedReads = 0
+    /// Agent Substrate: the last `substrate list --json` run as rows or one
+    /// note line, the agent a delete was asked for, and what the last row
+    /// action said.
+    @State private var substrateList: SubstrateAgentList?
+    @State private var confirmSubstrateDelete: SubstrateAgent?
+    @State private var substrateMessage = ""
 
     private var available: Bool { Runtime1010Features.supported(appState.installedRuntimeVersion) }
     private var managed: Bool { (area == .routing && status["managed"] as? Bool != false) || !appState.installationMutationsAllowed }
@@ -80,8 +89,21 @@ struct RuntimeFeaturesView: View {
         .onAppear { tab = initialTab }
         .task(id: readKey) { await load() }
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in refreshID = UUID() }
-        .sheet(item: $action) { item in
-            RuntimeFeatureActionSheet(action: item).environment(appState)
+        .sheet(item: $action, onDismiss: { actionPrefill = [:] }) { item in
+            RuntimeFeatureActionSheet(action: item, initialValues: actionPrefill).environment(appState)
+        }
+        // The TUI's consequence modal for d on an agent
+        // (sandbox_panel._substrate_delete): it shows the exact command, so
+        // nothing else asks (--yes).
+        .confirmationDialog(
+            SubstrateAgents.deleteTitle(ref: confirmSubstrateDelete?.ref ?? ""),
+            isPresented: Binding(get: { confirmSubstrateDelete != nil }, set: { if !$0 { confirmSubstrateDelete = nil } }),
+            presenting: confirmSubstrateDelete
+        ) { agent in
+            Button("Delete \(agent.ref)", role: .destructive) { deleteSubstrateAgent(agent) }
+        } message: { agent in
+            Text("\(SubstrateAgents.deleteSummary) \(SubstrateAgents.deleteConsequence(ref: agent.ref)) "
+                + "Will run: defenseclaw \((SubstrateAgents.deleteArguments(ref: agent.ref) ?? []).joined(separator: " "))")
         }
     }
 
@@ -125,7 +147,19 @@ struct RuntimeFeaturesView: View {
                 }
                 ForEach(rows) { row in
                     GroupBox("\(row.kind): \(row.name)") {
-                        Text(row.detail).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(row.detail).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            // routing_state._delete_action: remove this row.
+                            // Opens the same reviewed Remove action, filled in.
+                            if let removal = RuntimeFeatureJSON.removal(for: row) {
+                                Button("Remove…") {
+                                    actionPrefill = removal.values
+                                    action = removal.action
+                                }
+                                .controlSize(.small)
+                                .disabled(managed)
+                            }
+                        }
                     }
                 }
                 if let effective = status["effective"] as? [String: Any] {
@@ -165,6 +199,15 @@ struct RuntimeFeaturesView: View {
                     LabeledContent("Cache read", value: RuntimeFeatureJSON.cost(price["cache_read_per_mtok"]))
                     LabeledContent("Cache write", value: RuntimeFeatureJSON.cost(price["cache_write_per_mtok"]))
                     LabeledContent("Reasoning", value: RuntimeFeatureJSON.cost(price["reasoning_per_mtok"]))
+                    // Runtime 1.0.13: prices above an input-token threshold
+                    // (cmd_routing.routing_pricing_show "Long context" line).
+                    if let tier = RuntimeFeatureJSON.longContextTier(price) {
+                        Divider()
+                        Text(tier.title).font(.caption.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(tier.rows, id: \.label) { row in
+                            LabeledContent(row.label, value: row.value)
+                        }
+                    }
                 }
             }
         }
@@ -172,19 +215,86 @@ struct RuntimeFeaturesView: View {
 
     @ViewBuilder private var substrateContent: some View {
         Text("Manage agents in an existing Agent Substrate cluster. Sign-in, interactive sessions, and pulling work use Terminal; cluster deployment uses the runtime's Helm chart.").foregroundStyle(.secondary)
-        if !detail.isEmpty {
-            let actors = RuntimeFeatureJSON.records(detail["actors"]).filter { $0["deleted"] as? Bool != true }
-            if actors.isEmpty { Text("No active agents are visible to this account.") }
-            if actors.count > 50 { Text("Showing 50 of \(actors.count) agents. Use Actions → List agents for the complete list.").foregroundStyle(.secondary) }
-            ForEach(actors.prefix(50).indices, id: \.self) { index in
-                let row = actors[index]
-                GroupBox(RuntimeFeatureJSON.render(row["name"])) {
-                    LabeledContent("State", value: RuntimeFeatureJSON.render(row["state"]))
-                    LabeledContent("Connector", value: RuntimeFeatureJSON.render(row["connector"]))
-                    LabeledContent("Profile", value: RuntimeFeatureJSON.render(row["profile"]))
-                    LabeledContent("Namespace", value: RuntimeFeatureJSON.render(row["atespace"]))
-                    LabeledContent("Template", value: RuntimeFeatureJSON.render(row["template"]))
+        if !substrateMessage.isEmpty {
+            Text(substrateMessage).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        // The agents as the TUI lists them (substrate_state.parse_substrate_list):
+        // sorted by name, a name two agents share shown as atespace/name,
+        // the first 50, and one line for why there are none.
+        if let list = substrateList {
+            if !list.line.isEmpty {
+                Label(list.line, systemImage: list.signedOut ? "person.crop.circle.badge.exclamationmark" : "info.circle")
+                    .foregroundStyle(list.note.isEmpty ? Color.secondary : Cisco.orange)
+                    .textSelection(.enabled)
+                if list.signedOut { Text("Use Actions → Sign in.").foregroundStyle(.secondary) }
+            }
+            if list.rows.isEmpty, list.note.isEmpty { Text("No active agents are visible to this account.") }
+            ForEach(list.rows) { agent in
+                GroupBox(agent.ref) {
+                    LabeledContent("State", value: agent.state.isEmpty ? "unknown" : agent.state)
+                    LabeledContent("Connector", value: agent.connector.isEmpty ? "unknown" : agent.connector)
+                    LabeledContent("Profile", value: agent.profile.isEmpty ? "unknown" : agent.profile)
+                    LabeledContent("Up", value: agent.ageText())
+                    if agent.unattended { LabeledContent("Session", value: "unattended") }
+                    LabeledContent("Namespace", value: agent.atespace.isEmpty ? "unknown" : agent.atespace)
+                    LabeledContent("Template", value: agent.template.isEmpty ? "unknown" : agent.template)
+                    // Connect and pull take the whole terminal
+                    // (SUBSTRATE_TERMINAL_VERBS), so each is copied to
+                    // paste; delete asks first, then runs recorded.
+                    HStack {
+                        Button("Copy Connect Command") { copySubstrateCommand(verb: "connect", agent: agent) }
+                        Button("Copy Pull Command") { copySubstrateCommand(verb: "pull", agent: agent) }
+                        Spacer()
+                        Button("Delete…", role: .destructive) { confirmSubstrateDelete = agent }
+                    }
+                    .controlSize(.small)
+                    .disabled(!appState.installationMutationsAllowed)
                 }
+            }
+        }
+    }
+
+    /// `defenseclaw substrate connect|pull REF` for the selected
+    /// installation, copied to paste in a terminal (as the action sheet's
+    /// "Copy for Terminal" builds it). The reference is one the list built
+    /// from names that matched the launcher's own name rule.
+    private func copySubstrateCommand(verb: String, agent: SubstrateAgent) {
+        guard appState.installationMutationsAllowed,
+              let arguments = SubstrateAgents.terminalArguments(verb: verb, ref: agent.ref) else { return }
+        let context = appState.installationContext
+        let generation = appState.installationGeneration
+        let cli = appState.cli
+        Task { @MainActor in
+            guard let binary = await cli.locateBinary(named: "defenseclaw"),
+                  generation == appState.installationGeneration else {
+                substrateMessage = "The selected runtime is unavailable, or the installation changed."
+                return
+            }
+            let command = ["env", "DEFENSECLAW_HOME=\(context.homeRoot.path)", "DEFENSECLAW_CONFIG=\(context.configURL.path)", binary] + arguments
+            copyToPasteboard(command.map(ShellQuoting.quote).joined(separator: " "))
+            substrateMessage = "Copied for the selected installation: defenseclaw \(arguments.joined(separator: " ")). Run it in Terminal."
+        }
+    }
+
+    /// `defenseclaw substrate delete REF --yes`, after the confirmation,
+    /// through the app's recorded command path (Activity shows its argv and
+    /// exit status). The row goes at once; the next list run confirms it
+    /// (SandboxesPanelModel.drop_substrate).
+    private func deleteSubstrateAgent(_ agent: SubstrateAgent) {
+        guard appState.installationMutationsAllowed,
+              let arguments = SubstrateAgents.deleteArguments(ref: agent.ref) else { return }
+        let generation = appState.installationGeneration
+        Task { @MainActor in
+            let result = await appState.runCommand(
+                title: "substrate delete \(agent.ref)", arguments: arguments, mutation: true,
+                category: "sandbox", origin: "Agent Substrate"
+            )
+            guard generation == appState.installationGeneration else { return }
+            if result.succeeded {
+                substrateMessage = "Deleted \(agent.ref)."
+                refreshID = UUID()
+            } else {
+                substrateMessage = "substrate delete \(agent.ref) failed (exit \(result.exitCode)). Review the result in Activity."
             }
         }
     }
@@ -208,6 +318,7 @@ struct RuntimeFeaturesView: View {
         let generation = appState.installationGeneration
         let key = readKey
         status = [:]; detail = [:]; error = ""; unappliedReads = 0
+        substrateList = nil
         guard available, area != .controls else { return }
         loading = true
         defer { if readKey == key { loading = false } }
@@ -225,6 +336,15 @@ struct RuntimeFeaturesView: View {
             else { arguments = ["routing", "status", "--json"] }
             let result = await appState.runCommand(title: area == .substrate ? "Read Substrate agents" : "Read routing \(tab.lowercased())", arguments: arguments, mutation: false, category: "info", origin: "Runtime features")
             guard !Task.isCancelled, generation == appState.installationGeneration, key == readKey else { return }
+            if area == .substrate {
+                // Never an error: a signed-out launcher, an unreachable
+                // cluster or an answer the app cannot read is one line
+                // (parse_substrate_list).
+                substrateList = result.outputTruncated
+                    ? SubstrateAgentList(note: SubstrateAgents.notePrefix + "the list was larger than the app reads; run defenseclaw substrate list in Terminal")
+                    : SubstrateAgents.parse(exitCode: result.exitCode, output: result.output)
+                return
+            }
             guard result.succeeded, !result.outputTruncated, let object = RuntimeFeatureJSON.object(result.output) else {
                 error = area == .substrate && result.exitCode == 4 ? "Not signed in to Agent Substrate. Use Actions → Sign in." : "The runtime could not load this view. Check the recorded result in Activity."
                 return
@@ -258,11 +378,11 @@ struct RuntimeFeatureActionSheet: View {
     private var allowed: Bool { selectionCurrent && Runtime1010Features.supported(appState.installedRuntimeVersion) && (!action.mutation || appState.installationMutationsAllowed) }
     private var validation: String? {
         if let problem = action.validation(values) { return problem }
-        if action.configuration && configRead?.key != action.configKey(values) { return "Read the current setting before saving a replacement." }
+        if action.configuration && configRead?.key != action.configKey(values, runtimeVersion: appState.installedRuntimeVersion) { return "Read the current setting before saving a replacement." }
         return nil
     }
     private var preview: String {
-        action.configuration ? "Update \(action.configKey(values)) using the value reviewed below."
+        action.configuration ? "Update \(action.configKey(values, runtimeVersion: appState.installedRuntimeVersion)) using the value reviewed below."
             : ([action.binary] + action.command(values)).map(ShellQuoting.quote).joined(separator: " ")
     }
 
@@ -369,7 +489,7 @@ struct RuntimeFeatureActionSheet: View {
                 }
                 binary = python
                 arguments = ["-c", Runtime1010Features.configScript]
-                let request = ["operation": read ? "read" : "write", "key": action.configKey(capturedValues), "value": action.configurationValue(capturedValues), "sha256": configRead?.sha256 ?? ""]
+                let request = ["operation": read ? "read" : "write", "key": action.configKey(capturedValues, runtimeVersion: appState.installedRuntimeVersion), "value": action.configurationValue(capturedValues), "sha256": configRead?.sha256 ?? ""]
                 guard let data = try? JSONSerialization.data(withJSONObject: request), let encoded = String(data: data, encoding: .utf8) else { return }
                 input = encoded
             }
@@ -382,7 +502,7 @@ struct RuntimeFeatureActionSheet: View {
                 if let line = result.output.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) {
                     let hash = String(line.dropFirst(prefix.count))
                     if hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
-                        configRead = (action.configKey(capturedValues), hash)
+                        configRead = (action.configKey(capturedValues, runtimeVersion: appState.installedRuntimeVersion), hash)
                     }
                 }
                 output = output.components(separatedBy: .newlines).filter { !$0.hasPrefix(prefix) }.joined(separator: "\n")
