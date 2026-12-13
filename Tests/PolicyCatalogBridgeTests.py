@@ -105,6 +105,70 @@ class PolicyCatalogBridgeTests(unittest.TestCase):
         self.assertIn("Synthetic sandbox unavailable", next(v for v in data["views"] if v["id"] == "sandbox_packs")["error"])
         self.assertTrue(next(v for v in data["views"] if v["id"] == "policies")["rows"])
 
+    def test_secret_flow_summary_is_live_or_says_unavailable(self):
+        """policy_panel._load_secret_flow: tracked sessions and recent hits are the gateway's."""
+        packs = '{"packs":[{"name":"open","builtin":true,"profile":"open"}]}'
+
+        def flow_rows(data):
+            chains = next(view for view in data["views"] if view["id"] == "chains")
+            return [row["cells"][1] for row in chains["rows"] if not row["cells"][0]]
+
+        live = bridge.snapshot(self.cfg, packs, secret_flow_json=json.dumps({
+            "tracked_sessions": 3,
+            "recent_hits": [{"time": "2026-12-12T10:11:12Z", "action": "alert", "kind": "egress",
+                             "program": "curl", "host": "example.test", "sets": ["credentials"]}],
+        }))
+        rows = flow_rows(live)
+        self.assertIn("── tracked sessions: 3", rows)
+        self.assertTrue(any("curl->example.test" in row for row in rows), rows)
+        self.assertFalse(any("none recorded" in row for row in rows), rows)
+        quiet = flow_rows(bridge.snapshot(self.cfg, packs, secret_flow_json='{"tracked_sessions":0,"recent_hits":null}'))
+        self.assertIn("── recent hits: none recorded", quiet)
+        for payload in ({"secret_flow_error": "gateway not reachable"}, {}, {"secret_flow_json": "[1]"}, {"secret_flow_json": "{"}):
+            down = flow_rows(bridge.snapshot(self.cfg, packs, **payload))
+            self.assertTrue(any(row.startswith("── hits: unavailable: ") for row in down), down)
+            self.assertFalse(any("none recorded" in row for row in down), "an unread gateway must not read as no hits")
+
+    def test_single_connector_protection_changes_the_global_pack(self):
+        """policy_panel._protection_flow uses command_connector: no --connector on a single-connector install."""
+        self.cfg.guardrail.connectors = {}
+        self.cfg.guardrail.connector = "codex"
+        data = self.catalog()
+        scoped = [view for view in data["views"] if view["id"] == "optin" and view["scope"] not in ("", "global")]
+        actions = [action for view in scoped for row in view["rows"] for action in row["actions"]]
+        if not actions:
+            self.skipTest("this runtime lists no connector scope or opt-in pack for a single-connector config")
+        for action in actions:
+            self.assertEqual(action["arguments"][:3], ["guardrail", "protection", "enable"])
+            self.assertNotIn("--connector", action["arguments"])
+            self.assertIn("This install has one connector, so this changes the global pack.", action["consequence"])
+        # A multi-connector install keeps the connector scope.
+        self.cfg.guardrail.connectors = {"codex": PerConnectorGuardrailConfig(mode="action")}
+        multi = [action for view in self.catalog()["views"] if view["id"] == "optin" and view["scope"] == "codex"
+                 for row in view["rows"] for action in row["actions"]]
+        self.assertTrue(multi)
+        for action in multi:
+            self.assertEqual(action["arguments"][-2:], ["--connector", "codex"])
+
+    def test_header_headlines_and_custom_folder_template(self):
+        data = self.catalog()
+        self.assertTrue(data["header"].startswith("● "), data["header"])
+        headlines = {(view["id"], view["scope"]): view["headline"] for view in data["views"]}
+        self.assertEqual(headlines[("sandbox_packs", "")], "New sandboxes use the open pack (sandbox.pack); change it in Setup.")
+        self.assertTrue(headlines[("optin", "codex")].startswith("Scope: codex"), headlines[("optin", "codex")])
+        self.assertFalse(any("▾" in text for text in headlines.values()), "the scope picker replaces the dropdown mark")
+        for view_id in ("posture", "packs"):
+            for row in next(view for view in data["views"] if view["id"] == view_id)["rows"]:
+                templates = [action for action in row["actions"] if action.get("customFolder")]
+                self.assertEqual(len(templates), 1, row["cells"])
+                template = templates[0]
+                self.assertEqual(template["arguments"][:3], ["guardrail", "use-pack", "{folder}"])
+                self.assertNotIn("validationArguments", template, "the app adds validation once a folder is chosen")
+                self.assertIn("{folder}", template["consequence"])
+                self.assertTrue(template["mutation"])
+        chains = next(view for view in data["views"] if view["id"] == "chains")
+        self.assertFalse(any(action for row in chains["rows"] for action in row["actions"]))
+
     def test_old_runtime_reports_actionable_error_without_traceback(self):
         root = Path(self.temp.name)
         package = root / "defenseclaw"

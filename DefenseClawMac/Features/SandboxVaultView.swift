@@ -30,7 +30,9 @@ struct SandboxVaultCard: View {
     @State private var confirmRemove: SandboxVaultEntry?
     @State private var confirmCaptured: SandboxVaultEntry?
 
-    private var managed: Bool { appState.sandbox.status.adminConfigured }
+    /// A managed computer (the daemon's status carries the caller's own
+    /// policy), not merely one whose config.yaml sets sandbox.admin.
+    private var managed: Bool { appState.sandbox.managed }
     private var changesAllowed: Bool { appState.installationMutationsAllowed && appState.sandboxInspectionMayRead(generation: appState.installationGeneration) && !store.busy && !store.loading && store.error.isEmpty && store.list != nil }
     private var entries: [SandboxVaultEntry] { store.list?.entries ?? [] }
     private var selected: SandboxVaultEntry? {

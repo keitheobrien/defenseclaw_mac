@@ -47,6 +47,8 @@ enum DynamicConfigCatalog {
                 "label": f.label, "key": f.key, "kind": kind,
                 "value": value, "options": [str(o) for o in f.options],
                 "hint": f.hint,
+                # Whether a password row holds a value — never the value.
+                "stored": kind == "password" and bool(str(f.value).strip()),
             })
         out.append({"name": s.name, "summary": s.summary,
                     "help": getattr(s, "help", ""), "fields": fields})
@@ -58,6 +60,9 @@ enum DynamicConfigCatalog {
     struct LoadResult {
         var sections: [ConfigEditorSection]
         var values: [String: String]
+        /// Password keys that hold a value on disk (so the editor can offer
+        /// to clear one); the values themselves are never dumped.
+        var storedSecrets: Set<String> = []
     }
 
     /// Dump the runtime's catalog. nil on any failure (missing interpreter,
@@ -72,7 +77,16 @@ enum DynamicConfigCatalog {
               let raw = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         else { return nil }
 
+        let parsed = parse(raw)
+        guard !parsed.sections.isEmpty else { return nil }
+        return parsed
+    }
+
+    /// The dumped catalog as editor sections, the resolved values of the
+    /// editable rows, and which password rows hold a value.
+    static func parse(_ raw: [[String: Any]]) -> LoadResult {
         var values: [String: String] = [:]
+        var storedSecrets: Set<String> = []
         let sections: [ConfigEditorSection] = raw.compactMap { section in
             guard let name = section["name"] as? String else { return nil }
             let fields: [ConfigEditorField] = ((section["fields"] as? [Any]) ?? []).compactMap { item in
@@ -83,6 +97,9 @@ enum DynamicConfigCatalog {
                 let value = (row["value"] as? String) ?? ""
                 if !key.isEmpty, kind != .header, kind != .password {
                     values[key] = value
+                }
+                if !key.isEmpty, kind == .password, (row["stored"] as? Bool) == true {
+                    storedSecrets.insert(key)
                 }
                 return ConfigEditorField(
                     label: label,
@@ -100,8 +117,7 @@ enum DynamicConfigCatalog {
                 fields: fields
             )
         }
-        guard !sections.isEmpty else { return nil }
-        return LoadResult(sections: sections, values: values)
+        return LoadResult(sections: sections, values: values, storedSecrets: storedSecrets)
     }
 
     /// Unknown runtime kinds degrade to free-text so future field types stay
@@ -126,11 +142,20 @@ enum DynamicConfigCatalog {
     ) -> (section: ConfigEditorSection, values: [String: String])? {
         var fields: [ConfigEditorField] = []
         let values: [String: String] = [:]
+        // The catalog and the file can name a sandbox key differently: the
+        // 1.0.12+ catalog says `sandbox.*` while a config_version 9 file
+        // keeps the same key under `openshell:`. Compare both in the
+        // config_version 10 shape, so a configured sandbox key is not also
+        // listed here as "uncatalogued".
+        let known = Set(knownKeys.map(SandboxConfigKeys.canonical))
+        func catalogued(_ path: String) -> Bool {
+            knownKeys.contains(path) || known.contains(SandboxConfigKeys.canonical(path))
+        }
 
         func walk(_ node: YAMLNode, path: String) {
             switch node {
             case .scalar(let scalar):
-                guard !path.isEmpty, !knownKeys.contains(path) else { return }
+                guard !path.isEmpty, !catalogued(path) else { return }
                 let lower = path.lowercased()
                 let secret = lower.contains("api_key")
                     || lower.contains("private_key")
@@ -150,7 +175,7 @@ enum DynamicConfigCatalog {
                     walk(map[key]!, path: path.isEmpty ? key : "\(path).\(key)")
                 }
             case .sequence(let items):
-                guard !path.isEmpty, !knownKeys.contains(path) else { return }
+                guard !path.isEmpty, !catalogued(path) else { return }
                 fields.append(ConfigEditorField(
                     label: path,
                     key: "",

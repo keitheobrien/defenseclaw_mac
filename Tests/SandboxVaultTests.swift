@@ -195,6 +195,12 @@ struct SandboxVaultTests {
         expect(exposed.lastUsedAt != nil, "fractional-second timestamps parse")
         expect(ready.useCount == 3 && ready.sourceText == "added by you", "manual entry")
         expect(captured.sourceText == "captured from demo (claude prompt)" && captured.hostText == "—", "captured entry")
+        // Only `manual` is the person's own; a source this build does not
+        // know reads as captured, as the TUI's detail line does
+        // (vault_state.detail_line), never as "added by you".
+        expect(SandboxVaultEntry(name: "X_KEY", source: "").sourceText == "captured from a sandbox", "an unsourced entry is not the person's own")
+        expect(SandboxVaultEntry(name: "X_KEY", source: "imported", capturedFrom: "demo").sourceText == "captured from demo",
+               "an unknown source reads as captured")
         expect(captured.detailText.contains("no host yet") && captured.attention.contains("no host yet"), "needs_host explains")
         expect(exposed.attention.contains("rotate"), "exposed says rotate")
         expect(ready.detailText == "$STRIPE_API_KEY in a sandbox started with --vault STRIPE_API_KEY; sent only to api.stripe.com:443; added by you",

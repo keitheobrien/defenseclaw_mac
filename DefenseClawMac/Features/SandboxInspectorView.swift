@@ -37,11 +37,13 @@ struct SandboxInspectorView: View {
     }
 
     private var target: SandboxInspectionTarget {
+        // The row's backend decides which reads apply: the `openshell` CLI
+        // holds the policy and logs of an OpenShell sandbox only.
         .init(sandbox: row.name, gateway: appState.sandbox.status.gatewayName,
-              workspace: appState.sandbox.status.gatewayWorkspace)
+              workspace: appState.sandbox.status.gatewayWorkspace, backend: row.backend)
     }
     private var loadKey: String {
-        "\(appState.installationContext.homeRoot.path)|\(appState.installationGeneration)|\(target.gateway)|\(target.workspace)|\(target.sandbox)|\(refreshID)"
+        "\(appState.installationContext.homeRoot.path)|\(appState.installationGeneration)|\(target.gateway)|\(target.workspace)|\(target.sandbox)|\(target.backend)|\(refreshID)"
     }
     private var reader: SandboxInspectionStore.Reader {
         if let readOverride { return { binary, args in await readOverride(binary, args) } }
@@ -212,13 +214,26 @@ struct SandboxInspectorView: View {
             status(store.destinations)
             if let rows = store.destinations.value {
                 let shown = rows.filter { query.isEmpty || $0.host.localizedCaseInsensitiveContains(query) }
-                Table(shown, selection: $destination) { TableColumn("Observed destination", value: \.host) }.frame(height: 130)
+                // What each host is and how much it was used, as the TUI's
+                // sandbox detail words it (sandbox_state.destination_pairs).
+                Table(shown, selection: $destination) {
+                    TableColumn("Observed destination", value: \.host)
+                    TableColumn("What and how much", value: \.summary)
+                }.frame(height: 130)
                 if rows.isEmpty { Text("No destinations recorded for this sandbox. This does not prove that every connection was observed.").font(.caption) }
                 if let selected = rows.first(where: { $0.id == destination }) {
                     fieldTable(selected.fields)
                     let matches = activity.filter { $0.host == selected.host }
                     ForEach(Array(matches.prefix(8))) { event in Text("\(event.decision): \(event.message)").font(.caption) }
                     Button("Find this host in policy") { policySearch = selected.host; policyScope = "Effective"; tab = "Policy" }
+                }
+            }
+            // The TUI detail's "Model calls" rows: the models the sandbox
+            // called, from the same answer as the destinations.
+            if let models = store.modelCalls.value, !models.isEmpty {
+                Text("Model calls").font(.headline)
+                ForEach(models) { model in
+                    Text(model.text).font(.callout).textSelection(.enabled)
                 }
             }
             Divider()

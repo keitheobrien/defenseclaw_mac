@@ -54,6 +54,15 @@ struct LocalModelsView: View {
                         Text("\(row.count) observations · \(row.confidenceAccessibilityLabel)")
                         if let lineage = row.provenance {
                             Text("Publisher: \(lineage.publisher)\nCountry: \(lineage.countryDisplay)\nRoot model: \(lineage.rootModel)\nBase models: \(lineage.baseModels.joined(separator: ", "))\nSource: \(lineage.source)")
+                            // The rest of the TUI's provenance line
+                            // (ai_discovery_state detail): shown when reported.
+                            let lineageExtras = [
+                                ("Derivation", lineage.derivation), ("Quantization", lineage.quantization),
+                                ("Confidence", lineage.confidence),
+                                ("Quantized", lineage.quantized.map { $0 ? "true" : "false" } ?? ""),
+                                ("Distilled", lineage.distilled.map { $0 ? "true" : "false" } ?? ""),
+                            ].filter { !$0.1.isEmpty }.map { "\($0.0): \($0.1)" }
+                            if !lineageExtras.isEmpty { Text(lineageExtras.joined(separator: "\n")) }
                         }
                         ForEach(Array(row.signals.enumerated()), id: \.offset) { _, signal in
                             Divider()

@@ -39,6 +39,9 @@ struct OverviewView: View {
     /// Runtime-computed Overview lines (admission overrides summary, storage
     /// policy), re-read when the selected installation or its config changes.
     @State private var runtimeSummary: RuntimeOverviewSummary.Result?
+    /// The desktop-notifications flip waiting for its confirmation (the
+    /// state it would turn the toaster to).
+    @State private var pendingNotificationsState: Bool?
 
     struct HourlyPoint: Identifiable {
         let hour: Date
@@ -163,11 +166,37 @@ struct OverviewView: View {
 
     /// "What needs attention" (TUI build_notices): top-3 notices in emission
     /// order with severity symbols (the TUI's [!]/[*]/[>] glyphs), or the quiet fallback line.
+    /// overview_state.py::build_notices adds the guardrail-profile lookup
+    /// failure after the guardrail notices; the lookup itself is the
+    /// Effective policy fetch this view already makes.
+    private var allNotices: [OverviewNotice] {
+        var notices = appState.overviewNotices
+        if let lookup = appliedPolicy["Lookup error"]?.nonEmpty {
+            let index = notices.firstIndex { $0.level != .error } ?? notices.count
+            notices.insert(.init(level: .warn, message: lookup), at: index)
+        }
+        return notices
+    }
+
     private var noticesCard: some View {
-        let all = appState.overviewNotices
+        let all = allNotices
         let notices = showAllNotices ? all : Array(all.prefix(3))
         return DCCard("What Needs Attention", systemImage: "exclamationmark.bubble") {
-            if all.isEmpty {
+            if all.isEmpty, let review = appState.overviewAlertReviewNotice {
+                // "Runtime signals are quiet" must not sit above a queue of
+                // critical or high alerts (tui/app.py
+                // ::_overview_alert_review_notice).
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: noticeSymbol(review.level).name)
+                        .foregroundStyle(noticeColor(review.level))
+                        .accessibilityLabel(noticeSymbol(review.level).label)
+                    Text(review.message).font(.callout)
+                    Spacer(minLength: 8)
+                    Button("Open Alerts") { appState.openAlerts(filter: .all) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            } else if all.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(Cisco.green)
@@ -355,6 +384,24 @@ struct OverviewView: View {
                         Label("Run Doctor", systemImage: "stethoscope")
                     }
                     .disabled(doctorRunning || !appState.installationMutationsAllowed)
+                    // TUI `z`: turn AI discovery on when it is off, else run
+                    // one scan now (`defenseclaw agent discovery enable --yes`
+                    // / `scan`).
+                    Button {
+                        runOverviewCommand(
+                            title: discoveryAction.title,
+                            arguments: discoveryAction.arguments,
+                            category: discoveryAction.category,
+                            effects: discoveryAction.successEffects
+                        )
+                    } label: {
+                        Label(discoveryAction == .enable ? "Enable AI Discovery" : "Run AI Discovery",
+                              systemImage: discoveryAction.systemImage)
+                    }
+                    .disabled(!appState.installationMutationsAllowed || !appState.gatewayReachable)
+                    .help(discoveryAction == .enable
+                          ? "Turn on AI discovery in the gateway, restart it, and run the first scan"
+                          : "Run one AI discovery scan now through the running gateway")
                     Menu {
                         Button("Validate Configuration") {
                             runOverviewCommand(title: "Validate configuration", arguments: ["config", "validate"], category: "info")
@@ -363,6 +410,16 @@ struct OverviewView: View {
                             runOverviewCommand(title: "Check credentials", arguments: ["keys", "check"], category: "info")
                         }
                         Divider()
+                        // TUI `b`: the runtime's desktop notifications for
+                        // blocks and approval requests, with the state it
+                        // is in now.
+                        Button(appState.runtimeNotificationsEnabled
+                               ? "Desktop Notifications: On — Turn Off…"
+                               : "Desktop Notifications: Off — Turn On…") {
+                            pendingNotificationsState = !appState.runtimeNotificationsEnabled
+                        }
+                        .disabled(!appState.installationMutationsAllowed)
+                        Divider()
                         Button("Open Command Palette") { appState.commandPalettePresented = true }
                     } label: {
                         Label("Diagnostics", systemImage: "ellipsis.circle")
@@ -370,6 +427,28 @@ struct OverviewView: View {
                     Spacer()
                 }
                 .controlSize(.small)
+                // tui/screens/notifications.py::build_notifications_model:
+                // what the flip does, then the exact command it runs.
+                .confirmationDialog(
+                    pendingNotificationsState == true ? "Turn desktop notifications on?" : "Turn desktop notifications off?",
+                    isPresented: Binding(
+                        get: { pendingNotificationsState != nil },
+                        set: { if !$0 { pendingNotificationsState = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: pendingNotificationsState
+                ) { enabled in
+                    Button(enabled ? "Turn On" : "Turn Off") {
+                        pendingNotificationsState = nil
+                        appState.setRuntimeNotifications(enabled: enabled)
+                    }
+                    .disabled(!appState.installationMutationsAllowed)
+                    Button("Cancel", role: .cancel) { pendingNotificationsState = nil }
+                } message: { enabled in
+                    Text(enabled
+                         ? "Surfaces hook, guardrail and asset-policy blocks, observe-mode would-blocks, and pending approval prompts as desktop notifications. Clicking a notification does not approve anything.\n\nRuns: defenseclaw setup notifications on --yes (restarts the gateway so the change takes effect)."
+                         : "Stops the desktop toaster only. Event history, telemetry destinations and webhooks are not affected; they continue to record blocks and approvals.\n\nRuns: defenseclaw setup notifications off --yes (restarts the gateway so the change takes effect).")
+                }
 
                 if let reason = appState.installationReadOnlyReason {
                     Divider()
@@ -660,7 +739,7 @@ struct OverviewView: View {
                             : "Hook Calls (\(max(appState.health.connectors.count, 1)) connectors)",
                         value: "\(scoped.hookCalls)", tint: Cisco.blue
                     ) {
-                        metricDetail(filtered ? "fleet \(fleet.hookCalls)" : "Latest 500 audit events")
+                        metricDetail(hookCallsDetail(scoped: scoped, fleet: fleet, filtered: filtered))
                     }
                 }
                 .buttonStyle(InteractiveCardButtonStyle())
@@ -673,7 +752,9 @@ struct OverviewView: View {
                     StatCard(title: filtered ? "Blocks (\(scopeConnector))" : "Blocks",
                              value: "\(scoped.blocks)",
                              tint: scoped.blocks > 0 ? Cisco.red : .secondary) {
-                        metricDetail(filtered ? "fleet \(fleet.blocks)" : "Latest 500 decisions")
+                        metricDetail(filtered
+                            ? "\(scoped.blocksCaption) · all connectors \(fleet.blocks)"
+                            : scoped.blocksCaption)
                     }
                 }
                 .buttonStyle(InteractiveCardButtonStyle())
@@ -685,7 +766,7 @@ struct OverviewView: View {
                 } label: {
                     StatCard(title: filtered ? "Findings (\(scopeConnector))" : "Findings",
                              value: "\(scoped.findings)", tint: Cisco.orange) {
-                        metricDetail(filtered ? "fleet \(fleet.findings)" : "Unacknowledged")
+                        metricDetail(findingsDetail(filtered: filtered, fleet: fleet))
                     }
                 }
                 .buttonStyle(InteractiveCardButtonStyle())
@@ -695,12 +776,16 @@ struct OverviewView: View {
                 Button {
                     appState.openLogs(.init(preset: .guardrail))
                 } label: {
+                    // The gateway enforces the guardrail: with it stopped,
+                    // "ON" would read as live protection beside an offline
+                    // gateway (tui/app.py::_overview_metric_data, GAP-2248).
+                    let guardrailDown = appState.config.guardrailEnabled && !appState.gatewayReachable
                     StatCard(
                         title: guardrailTileTitle,
-                        value: appState.config.guardrailEnabled ? "ON" : "OFF",
-                        tint: appState.config.guardrailEnabled ? Cisco.green : .secondary
+                        value: guardrailDown ? "DOWN" : (appState.config.guardrailEnabled ? "ON" : "OFF"),
+                        tint: guardrailDown ? Cisco.orange : (appState.config.guardrailEnabled ? Cisco.green : .secondary)
                     ) {
-                        metricDetail("Current configuration")
+                        metricDetail(guardrailDown ? "Gateway not running" : "Current configuration")
                     }
                 }
                 .buttonStyle(InteractiveCardButtonStyle())
@@ -730,6 +815,40 @@ struct OverviewView: View {
                     .foregroundStyle(.tertiary)
             }
         }
+    }
+
+    /// The Hook Calls caption (tui/app.py::_overview_metric_data): the
+    /// persisted decisions behind the number — "allowed N · warned N ·
+    /// blocked N" — then every connector's total under a connector scope, or
+    /// what was counted outside the roster.
+    private func hookCallsDetail(scoped: OverviewEnforcementMetrics, fleet: OverviewEnforcementMetrics, filtered: Bool) -> String {
+        var parts = [scoped.hookCallsCaption]
+        if filtered {
+            let all = appState.hookCallStats.available ? appState.hookCallStats.totals().calls : fleet.hookCalls
+            parts.append("all connectors \(all)")
+        } else if appState.hookCallsOutsideRoster > 0 {
+            parts.append("outside roster \(appState.hookCallsOutsideRoster)")
+        }
+        if scoped.allTime, !appState.hookCallStats.complete { parts.append("counting older rows…") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The Findings caption: the severity split of the unacknowledged
+    /// alerts in scope (tui/app.py::_findings_metric_detail).
+    private func findingsDetail(filtered: Bool, fleet: OverviewEnforcementMetrics) -> String {
+        let scopedAlerts = appState.unackedAlerts.filter { appState.connectorFilterAllows($0.connectorName) }
+        let split = [Severity.critical, .high, .medium, .low].compactMap { severity -> String? in
+            let count = scopedAlerts.filter { $0.severity == severity }.count
+            return count > 0 ? "\(count) \(severity.rawValue.lowercased())" : nil
+        }
+        var parts = [split.isEmpty ? "Unacknowledged" : split.joined(separator: " · ")]
+        if filtered { parts.append("all connectors \(fleet.findings)") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// TUI `z`: enable when discovery is off or unreachable, else scan.
+    private var discoveryAction: AIDiscoveryPrimaryAction {
+        (appState.aiFetchEverSucceeded && appState.aiSnapshot.enabled) ? .scan : .enable
     }
 
     /// Per-connector aibom coverage (filtered ENFORCEMENT rows): Skills with
@@ -1009,11 +1128,34 @@ struct OverviewView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                if !box.runOutcome.isEmpty {
+                    // The run's own fail-closed outcome: a failed or blocked
+                    // repair fails a run whose health checks all passed.
+                    HStack(spacing: 6) {
+                        Text("Outcome").font(.caption).foregroundStyle(.secondary)
+                        Text(box.runOutcome.uppercased())
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(outcomeColor(box.runOutcome))
+                    }
+                }
+                if !box.repairSummaryParts.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("Repairs").font(.caption).foregroundStyle(.secondary)
+                        ForEach(box.repairSummaryParts, id: \.self) { part in
+                            Text(part)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(repairPartColor(part))
+                        }
+                    }
+                }
+                if !box.note.isEmpty {
+                    Text(box.note).font(.caption).foregroundStyle(.secondary)
+                }
                 if box.allGreen {
                     Text("All checks passing — nothing to address.")
                         .font(.caption)
                         .foregroundStyle(Cisco.green)
-                } else {
+                } else if !box.checks.isEmpty {
                     Divider()
                     ForEach(Array(box.checks.enumerated()), id: \.offset) { _, check in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1048,6 +1190,24 @@ struct OverviewView: View {
         if part.hasSuffix(" warn") { return Cisco.orange }
         if part.hasSuffix(" stale") { return Cisco.blue }
         return .secondary
+    }
+
+    /// tui/app.py doctor panel: healthy green, warning amber, failed red,
+    /// stale blue.
+    private func outcomeColor(_ outcome: String) -> Color {
+        switch outcome {
+        case "healthy": Cisco.green
+        case "failed": Cisco.red
+        case "stale": Cisco.blue
+        default: Cisco.orange
+        }
+    }
+
+    private func repairPartColor(_ part: String) -> Color {
+        if part.hasSuffix(" applied") { return Cisco.green }
+        if part.hasSuffix(" failed") || part.hasSuffix(" blocked") { return Cisco.red }
+        if part.hasSuffix(" declined") || part.hasSuffix(" no-op") { return .secondary }
+        return Cisco.orange
     }
 
     private func badgeSymbol(_ badge: String) -> String {

@@ -28,6 +28,7 @@ struct ActivityView: View {
     @State private var mutations: [ActivityMutation] = []
     @State private var search = ""
     @State private var selectedMutation: ActivityMutation?
+    @State private var rerunConfirmation: CommandActivityEntry?
     @State private var mutationLoadGeneration = 0
 
     private var commandEntries: [CommandActivityEntry] {
@@ -41,7 +42,7 @@ struct ActivityView: View {
         mutations.filter { mutation in
             guard appState.connectorFilterAllows(mutation.connector) else { return false }
             guard !search.isEmpty else { return true }
-            return "\(mutation.actor) \(mutation.action) \(mutation.targetType) \(mutation.targetID) \(mutation.reason)"
+            return "\(mutation.actor) \(mutation.action) \(mutation.targetType) \(mutation.targetID) \(mutation.reason) \(mutation.changes.joined(separator: " "))"
                 .localizedCaseInsensitiveContains(search)
         }
     }
@@ -78,6 +79,17 @@ struct ActivityView: View {
                     mutationInspector(mutation)
                 }
             }
+        }
+        .alert(
+            "Run this command again?",
+            isPresented: Binding(get: { rerunConfirmation != nil }, set: { if !$0 { rerunConfirmation = nil } }),
+            presenting: rerunConfirmation
+        ) { entry in
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+            Button("Run Again") { appState.rerunActivityEntry(entry) }
+        } message: { entry in
+            Text("\(entry.command)\n\nThis command changes DefenseClaw. It runs exactly as it did before and is recorded in Activity.")
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search activity")
         .toolbar {
@@ -162,7 +174,7 @@ struct ActivityView: View {
         if filteredMutations.isEmpty {
             DCEmptyState(
                 title: "No mutations",
-                message: "Gateway configuration mutations and policy changes appear here from gateway.jsonl and the audit database.",
+                message: "Operator and configuration changes and enforcement actions appear here from the audit database.",
                 systemImage: "clock.arrow.circlepath"
             )
         } else {
@@ -178,16 +190,17 @@ struct ActivityView: View {
                 TableColumn("Actor") { mutation in Text(mutation.actor).font(.dcCell) }.width(90)
                 TableColumn("Action") { mutation in Text(mutation.action).font(.dcCell) }.width(min: 100, ideal: 140)
                 TableColumn("Target") { mutation in
-                    Text(mutation.targetType.isEmpty ? mutation.targetID : "\(mutation.targetType)/\(mutation.targetID)")
-                        .font(.dcCell).lineLimit(1)
+                    Text(mutation.targetLabel).font(.dcCell).lineLimit(1)
                 }
                 TableColumn("Version Change") { mutation in
                     Text(mutation.versionFrom.isEmpty && mutation.versionTo.isEmpty ? "—" : "\(mutation.versionFrom) to \(mutation.versionTo)")
                         .font(.dcCellSecondary.monospaced()).foregroundStyle(.secondary)
                 }
                 .width(110)
-                TableColumn("Reason") { mutation in
-                    Text(mutation.reason).font(.dcCell).foregroundStyle(.secondary).lineLimit(1)
+                // tui/panels/activity.py::_render_mutations: the change
+                // itself when the record carries one, else its reason.
+                TableColumn("Change") { mutation in
+                    Text(Self.changeSummary(mutation)).font(.dcCell).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
         }
@@ -230,6 +243,19 @@ struct ActivityView: View {
                         }
                         .controlSize(.small)
                         .disabled(true)
+                    } else if let rerun = entry.rerun {
+                        // The TUI Activity panel's `!`. A mutation is
+                        // confirmed with its exact command first.
+                        Button {
+                            if rerun.mutation { rerunConfirmation = entry } else { appState.rerunActivityEntry(entry) }
+                        } label: {
+                            Label("Run Again", systemImage: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                        .disabled(rerun.mutation && !appState.installationMutationsAllowed)
+                        .help(rerun.mutation && !appState.installationMutationsAllowed
+                              ? (appState.installationReadOnlyReason ?? "This installation is read only.")
+                              : "Run this command again")
                     }
                     DCInspectorCloseButton { appState.activity.selectedID = nil }
                 }
@@ -257,6 +283,13 @@ struct ActivityView: View {
                     .buttonStyle(.borderless)
                     .help("Copy Output")
                     .accessibilityLabel("Copy command output")
+                    Button {
+                        saveOutput(entry)
+                    } label: { Image(systemName: "square.and.arrow.down") }
+                    .buttonStyle(.borderless)
+                    .disabled(entry.output.isEmpty)
+                    .help("Save Output…")
+                    .accessibilityLabel("Save command output")
                 }
                 Text(entry.output.isEmpty ? emptyOutputLabel(entry.status) : entry.output)
                     .font(.system(.caption, design: .monospaced))
@@ -269,16 +302,64 @@ struct ActivityView: View {
         }
     }
 
+    /// The TUI saves any Activity entry's output; the Mac writes it where
+    /// the person chooses, with the same run-header preamble as Export Last
+    /// Output. The text is what Activity already shows (argv masked).
+    private func saveOutput(_ entry: CommandActivityEntry) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "defenseclaw-output.log"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try appState.activityExportText(entry).write(to: url, atomically: true, encoding: .utf8)
+            appState.toast(.success, "Saved output to \(url.path)")
+        } catch {
+            appState.toast(.error, "Save failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// One line for the table: a single change, "N changes", or the reason.
+    private static func changeSummary(_ mutation: ActivityMutation) -> String {
+        if mutation.changes.count == 1 { return mutation.changes[0] }
+        if mutation.changes.count > 1 { return "\(mutation.changes.count) changes" }
+        return mutation.reason
+    }
+
     private func mutationInspector(_ mutation: ActivityMutation) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             DCInspectorHeader(mutation.action, onClose: { selectedMutation = nil })
             KeyValueGrid(pairs: [
                 ("Actor", mutation.actor),
-                ("Target", "\(mutation.targetType)/\(mutation.targetID)"),
+                ("Target", mutation.targetLabel.isEmpty ? "—" : mutation.targetLabel),
                 ("When", mutation.timestamp.formatted()),
+                ("Version", mutation.versionFrom.isEmpty && mutation.versionTo.isEmpty
+                    ? "" : "\(mutation.versionFrom.isEmpty ? "?" : mutation.versionFrom) → \(mutation.versionTo.isEmpty ? "?" : mutation.versionTo)"),
+                ("Connector", mutation.connector),
                 ("Reason", mutation.reason.isEmpty ? "—" : mutation.reason),
-            ])
-            DiffView(before: mutation.beforeJSON, after: mutation.afterJSON)
+            ].filter { !$0.1.isEmpty })
+            if !mutation.changes.isEmpty {
+                // The field changes the record carries, one
+                // "path: before -> after" line each (tui/panels/activity.py
+                // ::_diff_line).
+                Divider()
+                Text("Changes").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(mutation.changes.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            } else if mutation.beforeJSON.isEmpty, mutation.afterJSON.isEmpty {
+                Text("No field-level change was recorded for this event.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                DiffView(before: mutation.beforeJSON, after: mutation.afterJSON)
+            }
             Spacer()
         }
         .padding(12)
@@ -288,15 +369,25 @@ struct ActivityView: View {
         mutationLoadGeneration += 1
         let generation = mutationLoadGeneration
         let installationGeneration = appState.installationGeneration
+        // tui/services/v8_event_history.py::load_mutations: the newest
+        // operator / config changes and enforcement actions, read on their
+        // own. They are a small share of the history, so the newest mixed
+        // rows (what the stream snapshot holds) show almost none of them.
+        let canonical = await appState.audit.mutationHistory(limit: 500)
+        guard !Task.isCancelled,
+              installationGeneration == appState.installationGeneration else { return }
         let fromDB = await appState.audit.activityEvents(limit: 500)
         guard !Task.isCancelled,
               installationGeneration == appState.installationGeneration else { return }
-        let fromStream = await appState.stream.activity
+        // Only an audit store without canonical rows falls back to the
+        // stream snapshot; with them it would repeat the same records.
+        let fromStream = canonical == nil ? await appState.stream.activity : []
         var seen = Set<String>()
+        var seenIDs = Set<String>()
         var merged: [ActivityMutation] = []
-        for mutation in (fromDB + fromStream).sorted(by: { $0.timestamp > $1.timestamp }) {
+        for mutation in ((canonical ?? []) + fromDB + fromStream).sorted(by: { $0.timestamp > $1.timestamp }) {
             let key = "\(mutation.timestamp.timeIntervalSince1970)-\(mutation.action)-\(mutation.targetID)"
-            if seen.insert(key).inserted { merged.append(mutation) }
+            if seenIDs.insert(mutation.id).inserted, seen.insert(key).inserted { merged.append(mutation) }
         }
         guard !Task.isCancelled,
               generation == mutationLoadGeneration,

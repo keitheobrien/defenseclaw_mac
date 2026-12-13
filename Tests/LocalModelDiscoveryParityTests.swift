@@ -137,6 +137,16 @@ struct LocalModelDiscoveryParityTests {
                 == "model: id=llama3:8b-q4 relevance=primary owner=Ollama discovery_confidence=92%",
             "classification metadata appears in bounded inspector detail"
         )
+        // ai_discovery_state detail lines: provider sits between format and recipe.
+        var served = AIUsageModel()
+        served.id = "qwen2.5"
+        served.format = "gguf"
+        served.provider = "ollama"
+        served.recipe = "llamacpp"
+        expect(
+            AIDiscoveryGrouping.modelDetail(served) == "model: id=qwen2.5 format=gguf provider=ollama recipe=llamacpp",
+            "the model provider is part of the detail: \(AIDiscoveryGrouping.modelDetail(served))"
+        )
 
         let diagnostics = AIDiscoveryDiagnostics.fromMapping([
             "result": "partial",
@@ -322,6 +332,23 @@ struct LocalModelDiscoveryParityTests {
         expect(
             snapshot.discoveryHeaderParts.last == "model-lookup=online",
             "online provenance lookup is visible in the discovery header"
+        )
+        // ai_discovery_state.header_parts: no file count before a scan, and a
+        // scan that did not complete or had errors says so.
+        var partial = AIUsageSnapshot()
+        partial.activeSignals = 2
+        partial.result = " Partial "
+        partial.detectorErrors = ["binary": "permission denied", "mcp": "timeout"]
+        expect(
+            partial.discoveryHeaderParts == ["active=2", "scan=partial", "errors=2", "model-lookup=offline"],
+            "a partial scan and its detector errors are in the header: \(partial.discoveryHeaderParts)"
+        )
+        partial.errors = 5
+        partial.result = "ok"
+        partial.filesScanned = 942
+        expect(
+            partial.discoveryHeaderParts == ["active=2", "files=942", "errors=5", "model-lookup=offline"],
+            "the reported error count wins over the detector list: \(partial.discoveryHeaderParts)"
         )
 
         var newAgent = makeSignal(id: "new", name: "New agent", category: "ai_cli", product: "New")

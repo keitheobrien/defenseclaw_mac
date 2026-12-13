@@ -20,6 +20,105 @@ let sandboxAdminMessage = "blocked by your organization's DefenseClaw policy"
 /// sandboxapi.HooksUnreachableWarning.
 let sandboxHooksUnreachableWarning = "DefenseClaw hooks are not reaching the daemon; every tool call is being blocked"
 
+/// Text a person or the sandbox wrote, made safe to show: a port of
+/// sandbox_state._safe (Go sandboxapi.DisplayText). Tabs and line breaks
+/// become spaces, every other control character and bidirectional mark
+/// becomes U+FFFD, and `limit` cuts the text to that many UTF-8 bytes at a
+/// character boundary. The daemon passes a managed profile's name, its
+/// description and the request-access contact through from the
+/// organization's policy, so none of them may reorder or hide a line.
+enum SandboxText {
+    /// The longest request-access contact any surface shows
+    /// (sandboxapi.MaxRequestAccessBytes).
+    static let maxRequestAccessBytes = 512
+
+    private static let bidiControls: Set<UInt32> = {
+        var out: Set<UInt32> = [0x061C, 0x200E, 0x200F]
+        out.formUnion(0x202A...0x202E)
+        out.formUnion(0x2066...0x2069)
+        return out
+    }()
+
+    static func safe(_ value: String, limit: Int = 0) -> String {
+        var out = String.UnicodeScalarView()
+        var bytes = 0
+        for scalar in value.unicodeScalars {
+            let code = scalar.value
+            var shown = scalar
+            if code == 0x09 || code == 0x0A || code == 0x0D || code == 0x2028 || code == 0x2029 {
+                shown = " "
+            } else if code < 0x20 || code == 0x7F || (0x80...0x9F).contains(code) || bidiControls.contains(code) {
+                shown = "\u{FFFD}"
+            }
+            if limit > 0 {
+                let width = String(shown).utf8.count
+                if bytes + width > limit { break }
+                bytes += width
+            }
+            out.append(shown)
+        }
+        return String(out)
+    }
+}
+
+/// The managed daemon's reasons the panel words itself (sandbox_state.py,
+/// from Go sandboxapi): the temporary setup-change notice
+/// (UnavailableSetupChanging), which says to retry and so gets no
+/// "contact IT" line; the organization's switch (OrganizationOffReason);
+/// and a profile that refuses the account (AccountNotAllowedReason).
+enum SandboxManagedText {
+    static let setupChangingNotice = "your organization changed how sandboxes run on this computer, and DefenseClaw "
+        + "is still setting that up; try again in a few minutes"
+    static let organizationOffReason = "sandboxes are turned off by your organization"
+    static let accountNotAllowedReason = "your organization doesn't allow sandboxes for your account"
+}
+
+/// The `managed` part of the status (sandboxapi.ManagedStatus, the TUI's
+/// ManagedPolicy): the caller's own sandbox policy as the managed gateway
+/// resolved it for this account. It names no other account. nil on a
+/// computer that is not managed.
+struct SandboxManagedPolicy: Sendable, Hashable {
+    var profile = ""
+    var description = ""
+    /// The directory could not be reached: the default profile applies
+    /// until it can.
+    var provisional = false
+    var effectiveDigest = ""
+    var updatedAt: Date?
+    var requestAccess = ""
+    var installMode = ""
+    var driver = ""
+    var openShellVersion = ""
+    var pendingRestart = false
+    /// Why sandboxes cannot run for the caller ("" when they can).
+    var unavailable = ""
+    /// The account's profile refuses sandboxes (managed.account_denied): the
+    /// account-wide verdict `sandbox run` refuses with (runtime 1.0.12+).
+    var accountDenied = false
+}
+
+/// The sandbox.admin switches the panel honours before it asks the daemon
+/// (the TUI's AdminPolicy). On a computer the user administers they are read
+/// from config.yaml (admin_policy_from_config); on a managed computer the
+/// daemon's explain answers (admin_policy_from_explain) and the local file
+/// is not read. `allowUnblockKey` is the switch as the user's config.yaml
+/// spells it (`openshell.admin.allow_unblock` in a config_version 9 file).
+struct SandboxAdminPolicy: Sendable, Hashable {
+    var allowUnblock: Bool?
+    var allowedHarnesses: [String] = []
+    var allowUnblockKey = "sandbox.admin.allow_unblock"
+
+    var unblockRefused: Bool { allowUnblock == false }
+    /// The next step after an allow_unblock refusal (ADMIN_UNBLOCK_NEXT).
+    var unblockNext: String { "ask your DefenseClaw administrator (\(allowUnblockKey) is off)" }
+    /// A saved unblock the organization's policy ignores (ADMIN_UNBLOCK_IGNORED).
+    var unblockIgnored: String { "your saved unblock is off: \(allowUnblockKey)" }
+    /// sandbox_state._unblock_action: why Unblock is not offered at all.
+    var unblockRefusal: String { "Unblocking is \(sandboxAdminMessage); \(unblockNext)." }
+    /// sandbox_state._ask_action: why "Always" is not offered.
+    var alwaysRefusal: String { "Always-approve is \(sandboxAdminMessage); approve once instead." }
+}
+
 /// The OpenShell compute driver a gateway runs, as far as the app needs it:
 /// a port of the table in internal/openshell/driver.go (the TUI's
 /// COMPUTE_DRIVERS). A driver without host mounts runs every sandbox on a
@@ -41,6 +140,91 @@ struct SandboxDriver: Sendable, Hashable {
         case "vm": return .vm
         case let other: return SandboxDriver(name: other, label: other, hostMounts: false)
         }
+    }
+}
+
+/// The sandbox backends this build knows: a port of
+/// cli/defenseclaw/sandbox_backends.py (itself a mirror of
+/// internal/sandboxbackend). Names are the values of `sandbox.backend` and
+/// `sandbox run --backend` (runtime 1.0.12+).
+struct SandboxBackend: Sendable, Hashable {
+    var name: String
+    var displayName: String
+    var preview = false
+
+    /// The display name, with "(preview)" for a preview backend.
+    var label: String { preview ? "\(displayName) (preview)" : displayName }
+
+    static let openShell = SandboxBackend(name: "openshell", displayName: "OpenShell")
+    static let box = SandboxBackend(name: "box", displayName: "Strands Box", preview: true)
+    static let table: [SandboxBackend] = [.openShell, .box]
+    static let defaultName = openShell.name
+
+    static func lookup(_ name: String) -> SandboxBackend? {
+        table.first { $0.name == name }
+    }
+
+    /// sandbox_state.backend_label: a backend as the panel names it — its
+    /// display name, or a name this build does not know as is. Empty (a
+    /// daemon of a release before backends, which ran OpenShell only) is
+    /// the default backend.
+    static func label(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let resolved = trimmed.isEmpty ? defaultName : trimmed
+        return lookup(resolved)?.label ?? resolved
+    }
+
+    /// sandbox_state.launch_backends: the backends a new run may pick, the
+    /// configured one first; none with fewer than two set up (no picker).
+    static func launchChoices(_ status: SandboxStatus) -> [String] {
+        guard status.backends.count >= 2 else { return [] }
+        let first = status.backends.contains(status.backend) ? status.backend : status.backends[0]
+        return [first] + status.backends.filter { $0 != first }
+    }
+
+    /// tui/panels/setup.py sandbox_backend_lines: one line per backend of a
+    /// `sandbox backends --json` report, for the Sandbox setup form's
+    /// read-only "Backends" section. Empty when the command did not answer.
+    static func setupLines(report: Any?) -> [String] {
+        guard let rows = (report as? [String: Any])?["backends"] as? [Any] else { return [] }
+        func text(_ value: Any?) -> String {
+            ((value as? String) ?? "").trimmingCharacters(in: .whitespaces)
+        }
+        func truthy(_ value: Any?) -> Bool {
+            if let flag = value as? Bool { return flag }
+            if let number = value as? NSNumber { return number.boolValue }
+            return !text(value).isEmpty
+        }
+        var lines: [String] = []
+        for case let row as [String: Any] in rows {
+            let name = text(row["name"])
+            guard !name.isEmpty else { continue }
+            var label = text(row["display_name"]).isEmpty ? name : text(row["display_name"])
+            if truthy(row["preview"]) { label += " (preview)" }
+            if text(row["platform"]) == "refused" {
+                let reason = text(row["platform_reason"])
+                lines.append("\(label): not on this machine (\(reason.isEmpty ? "refused" : reason))")
+                continue
+            }
+            let version = text(row["version"])
+            let supported = text(row["supported"])
+            let state: String
+            if !truthy(row["installed"]) {
+                state = "not installed"
+            } else if !version.isEmpty, !truthy(row["version_supported"]) {
+                state = "\(version), not supported (DefenseClaw drives \(supported))"
+            } else {
+                state = "installed \(version)".trimmingCharacters(in: .whitespaces)
+            }
+            let on: String
+            if row["enabled"] == nil || row["enabled"] is NSNull {
+                on = "your organization decides"
+            } else {
+                on = truthy(row["enabled"]) ? "sandboxes on" : "sandboxes off"
+            }
+            lines.append("\(label): \(state) · \(on)")
+        }
+        return lines
     }
 }
 
@@ -67,6 +251,50 @@ enum SandboxStopOutcome {
 /// The sandbox commands the Sandboxes panel runs beyond stop/pull/undo, kept
 /// here so their argv shape is unit-tested against `defenseclaw sandbox --help`.
 enum SandboxCommands {
+    /// internal/sandbox/sandboxname.Valid: the only names DefenseClaw gives
+    /// a sandbox (lowercase letters, digits and '-', at most 63), which also
+    /// keeps a name from the daemon's JSON from being read as a flag before
+    /// it goes into a command line.
+    static func validName(_ name: String) -> Bool {
+        name.range(of: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", options: .regularExpression) != nil
+    }
+
+    /// A word from the daemon's JSON that is safe as one positional
+    /// argument: not empty, not something a command line could read as a
+    /// flag, and one word (no white space or control character). The app
+    /// passes argv arrays, never a shell string, so nothing else in it can
+    /// change the command.
+    private static func plainArgument(_ word: String, maxBytes: Int) -> Bool {
+        guard let first = word.unicodeScalars.first, first != "-", word.utf8.count <= maxBytes else { return false }
+        return !word.unicodeScalars.contains {
+            $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value)
+        }
+    }
+
+    /// A destination from the daemon's feed, safe to hand to
+    /// `sandbox unblock HOST`: a host name, an IP literal or a "*." pattern.
+    static func validHostArgument(_ host: String) -> Bool { plainArgument(host, maxBytes: 255) }
+
+    /// An ask's ID from the daemon's JSON (manager.approvalID: "ap_" and 16
+    /// hex digits), safe as the ID of `sandbox approve|reject NAME ID`.
+    static func validApprovalID(_ id: String) -> Bool { plainArgument(id, maxBytes: 160) }
+
+    /// `sandbox undo NAME --preview`: only shows what undo would change
+    /// (sandboxcli.Undo returns before any stop or restore; for a copy it
+    /// previews the revert of the last `pull --apply`). The TUI shows the
+    /// same preview before it asks (sandbox_panel._sandbox_undo).
+    static func undoPreview(_ name: String) -> [String] {
+        ["sandbox", "undo", name, "--preview"]
+    }
+
+    /// Whether an undo preview said there is nothing to put back
+    /// (sandboxcli.Undo and undoApply: "nothing to undo: …", "nothing else
+    /// to undo: …"), so the destructive button is not offered.
+    static func undoPreviewIsEmpty(_ output: String) -> Bool {
+        let text = output.lowercased()
+        return text.contains("nothing to undo") || text.contains("nothing else to undo")
+    }
+
     /// `sandbox stop NAME --yes --discard-unsynced` (runtime 1.0.7): stops a
     /// sandbox whose MicroVM disk could not be synced, losing what it wrote
     /// since its last sync — the command the refusal text names.
@@ -107,6 +335,11 @@ struct SandboxStatus: Sendable, Hashable {
     /// gateway.driver: "docker" or "vm"; empty from a daemon older than the
     /// field, or before a gateway answered.
     var driver = ""
+    /// The configured sandbox backend and the backends set up for the
+    /// account (runtime 1.0.12+); empty from a daemon of a release before
+    /// backends, which ran OpenShell only.
+    var backend = ""
+    var backends: [String] = []
     var pack = ""
     var profile = ""
     var adminConfigured = false
@@ -119,6 +352,9 @@ struct SandboxStatus: Sendable, Hashable {
     /// for this account because another account's process runs it
     /// (GAP-0307): setup would stop there.
     var gatewayElsewhere = ""
+    /// The caller's own policy on a managed computer (the status's
+    /// `managed` object); nil everywhere else.
+    var managed: SandboxManagedPolicy?
 
     /// Why every new run works on a copy (the gateway's driver mounts no
     /// host folders), or "".
@@ -127,12 +363,18 @@ struct SandboxStatus: Sendable, Hashable {
         guard !driver.isEmpty, !current.hostMounts else { return "" }
         return "\(current.label) sandboxes work on a copy; pull brings the changes back."
     }
+
+    /// sandbox_state.SandboxesPanelModel._account_denied.
+    var accountDenied: Bool { managed?.accountDenied == true }
 }
 
 struct SandboxRow: Identifiable, Sendable, Hashable {
     var name = ""
     var harness = ""
     var harnessName = ""
+    /// The sandbox backend it runs on; empty from a daemon of a release
+    /// before backends, which ran OpenShell only.
+    var backend = ""
     var phase = ""
     var pack = ""
     var profile = ""
@@ -272,6 +514,10 @@ struct SandboxRow: Identifiable, Sendable, Hashable {
     }
     var hookEventsLabel: String { hookEventsText.isEmpty ? "—" : hookEventsText }
 
+    /// The last tool block as the detail shows it: the verdict without the
+    /// advice written for the agent (detail_pairs: verdict_reason).
+    var lastToolBlock: String { SandboxVerdict.reason(lastBlocked) }
+
     /// The failed hook calls, as the daemon's hook.failed event words them
     /// (the TUI's SandboxRow.hook_failure_alert).
     var hookFailureAlert: String {
@@ -335,6 +581,13 @@ struct SandboxAsk: Identifiable, Sendable, Hashable {
     var rationale = ""
     var status = ""
     var createdAt: Date?
+    /// The bare host of each endpoint, and the proposal's allowed IPs: what
+    /// decides whether "always" is offered (alwaysRefusal).
+    var endpointHosts: [String] = []
+    var allowedIPs: [String] = []
+    /// OpenShell's own notes on the proposal, and how often the sandbox tried.
+    var securityNotes = ""
+    var hitCount = 0
 
     var destination: String { host.isEmpty ? "—" : SandboxFormat.hostPort(host, port) }
     /// What Approve opens: every endpoint when there are several.
@@ -345,6 +598,103 @@ struct SandboxAsk: Identifiable, Sendable, Hashable {
         case "network_rule": "network"
         default: kind.isEmpty ? "—" : kind
         }
+    }
+
+    /// Why "always" is not offered for this ask, or "" (the TUI's
+    /// AskRow.always_refusal). The daemon opens a port on this machine, a
+    /// private or IP-literal address, and a proposal with allowed IPs for
+    /// one sandbox only (manager.alwaysApprovable) and refuses
+    /// `approve --always` for them; `risky` marks exactly that reach.
+    var alwaysRefusal: String {
+        let hosts = endpointHosts.isEmpty ? (host.isEmpty ? [] : [host]) : endpointHosts
+        if kind == "host_port" || hosts.contains(where: SandboxFormat.isHostLocal) {
+            let portText = port > 0 ? " \(port)" : ""
+            return "a port on this machine opens for this sandbox only (future sandboxes: run with --host-port\(portText))"
+        }
+        if risky || !allowedIPs.isEmpty || hosts.contains(where: SandboxFormat.isIPLiteral) {
+            return "private, IP-literal and host-local destinations open for this sandbox only"
+        }
+        return ""
+    }
+
+    /// Whether the ask may be approved for every sandbox
+    /// (SandboxesPanelModel.always_offered).
+    func alwaysOffered(admin: SandboxAdminPolicy) -> Bool {
+        alwaysRefusal.isEmpty && !admin.unblockRefused
+    }
+
+    /// Why the Always button is off, for its help text and caption: the
+    /// ask's own refusal first, then the organization's.
+    func alwaysNote(admin: SandboxAdminPolicy) -> String {
+        if !alwaysRefusal.isEmpty { return "No always for \(destination): \(alwaysRefusal); approve once instead." }
+        return admin.unblockRefused ? admin.alwaysRefusal : ""
+    }
+
+    /// The ask's detail rows, in the TUI's order (detail_pairs, Asks view);
+    /// the Decide row says which decisions are open, as the Mac's buttons
+    /// name them.
+    func detailPairs(admin: SandboxAdminPolicy) -> [(String, String)] {
+        var pairs: [(String, String)] = [
+            ("Sandbox", sandbox.isEmpty ? "—" : sandbox),
+            ("Ask", id),
+            ("Kind", kindLabel),
+            ("Destination", destination),
+        ]
+        if endpoints.count > 1 { pairs.append(("Opens", endpoints.joined(separator: ", "))) }
+        if !binary.isEmpty { pairs.append(("Binary", binary)) }
+        pairs.append(("Risk", risky ? "risky: private, IP-literal or host-local reach" : "—"))
+        for (label, value) in [("Reason", reason), ("Rationale", rationale), ("Notes", securityNotes)] where !value.isEmpty {
+            pairs.append((label, value))
+        }
+        if hitCount > 0 { pairs.append(("Attempts", String(hitCount))) }
+        let decide: String
+        if !alwaysRefusal.isEmpty {
+            decide = "Approve once or Reject (no always: \(alwaysRefusal))"
+        } else if admin.unblockRefused {
+            decide = "Approve once or Reject (always-approve is \(sandboxAdminMessage))"
+        } else {
+            decide = "Approve, Always or Reject"
+        }
+        pairs.append(("Decide", decide))
+        return pairs
+    }
+}
+
+/// How a sandbox tool verdict's reason reads without the advice written
+/// for the agent (sandbox_state.verdict_reason / verdict_subject). A verdict
+/// starts "DefenseClaw policy blocked this action (rule ID: Title)." (the
+/// host hook's wording, GAP-1885) or an older gateway's "Blocked by
+/// DefenseClaw rule ID: Title.", then says "Do not retry it in another
+/// form.", which the feed and the detail leave out.
+enum SandboxVerdict {
+    private static let reasonPattern = try! NSRegularExpression(
+        pattern: #"^((?:Blocked|Held for approval|Flagged) by DefenseClaw (?:rule \S+.*?|policy)"#
+            + #"|DefenseClaw (?:policy )?(?:blocked this action|needs your confirmation for this action)"#
+            + #"(?: under your organization's policy)?(?: \(.*?\))?)\.(?:\s|$)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let subjectPattern = try! NSRegularExpression(
+        pattern: #"^DefenseClaw (?:policy )?(?:blocked this action|needs your confirmation for this action)"#
+            + #"(?: under your organization's policy)?(?: \((.*)\))?$"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
+    /// A tool verdict's reason without the advice addressed to the agent.
+    static func reason(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let match = reasonPattern.firstMatch(in: trimmed, options: [.anchored], range: range),
+              let group = Range(match.range(at: 1), in: trimmed) else { return trimmed }
+        return String(trimmed[group])
+    }
+
+    /// The rules a verdict reason names ("rule ID: Title"; "" for none), or
+    /// nil for a reason in another wording.
+    static func subject(_ reason: String) -> String? {
+        let range = NSRange(reason.startIndex..., in: reason)
+        guard let match = subjectPattern.firstMatch(in: reason, options: [.anchored], range: range) else { return nil }
+        guard let group = Range(match.range(at: 1), in: reason) else { return "" }
+        return String(reason[group])
     }
 }
 
@@ -366,8 +716,11 @@ struct SandboxActivity: Identifiable, Sendable, Hashable {
     var rule = ""
     /// The refusals like this one folded into it ("(and N more like it)").
     var repeats = 0
-    /// An egress.unblocked event lifted this block since it happened.
+    /// An egress.unblocked event (or an approved ask for the same host)
+    /// lifted this block since it happened; `liftedBy` says which
+    /// ("unblocked", "approved").
     var unblocked = false
+    var liftedBy = ""
 
     var id: String { "\(epoch)|\(seq)|\(kind)|\(host)" }
     var isBlockedDestination: Bool { kind == "egress.blocked" && !host.isEmpty }
@@ -379,10 +732,13 @@ struct SandboxActivity: Identifiable, Sendable, Hashable {
             && host == other.host && port == other.port
     }
 
+    /// Tool blocks get their own glyph (the TUI's ActivityRow.glyph):
+    /// Unblock lifts only blocked destinations (✗), never a tool verdict.
     var glyph: String {
         switch kind {
         case "egress.allowed": "✓"
-        case "egress.blocked", "tool.blocked", "hook.failed": "✗"
+        case "egress.blocked", "hook.failed": "✗"
+        case "tool.blocked", "hook.blocked": "⊘"
         case "egress.unblocked": "↺"
         case "egress.large_upload", "finding": "⚠"
         case "approval.requested", "tool.asked": "?"
@@ -391,10 +747,22 @@ struct SandboxActivity: Identifiable, Sendable, Hashable {
         }
     }
 
+    /// Whether the event is a guardrail verdict on a tool call, which
+    /// DefenseClaw's rules decide and no unblock changes.
+    var isToolVerdict: Bool { kind == "tool.blocked" || kind == "tool.asked" }
+
+    /// Why DefenseClaw blocked the destination, in a sentence when the
+    /// daemon sent one (the TUI's ActivityRow.explanation).
+    var explanation: String {
+        let sentence = reason.trimmingCharacters(in: .whitespaces)
+        if !sentence.isEmpty, !SandboxReasonLabels.isToken(sentence) { return sentence }
+        return why
+    }
+
     /// The display line without the glyph the daemon's message may carry.
     var summary: String {
         var text = message.trimmingCharacters(in: .whitespaces)
-        if let first = text.first, "✓✗⚠?↺".contains(first) {
+        if let first = text.first, "✓✗⚠?↺⊘".contains(first) {
             text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
         switch kind {
@@ -412,12 +780,33 @@ struct SandboxActivity: Identifiable, Sendable, Hashable {
             return SandboxFormat.hostPort(host, port) + (why.isEmpty ? "" : " (\(why))") + more
         case "approval.requested":
             // The daemon's message is a whole sentence ("the sandbox asks to
-            // reach port 5432 on your machine"), as the Go CLI prints it.
-            return text.isEmpty ? "asks to reach " + SandboxFormat.hostPort(host, port) : text
+            // reach port 5432 on your machine"), as the Go CLI prints it; a
+            // triage reason that does not say what is asked ("approvals are
+            // manual for the strict profile") gets the destination first
+            // (the TUI's ActivityRow.summary).
+            let destination = host.isEmpty ? "" : SandboxFormat.hostPort(host, port)
+            if !text.isEmpty, host.isEmpty || text.contains(host) || text.contains("asks to reach") { return text }
+            if !text.isEmpty { return "asks to reach \(destination) (\(text))" }
+            return "asks to reach " + (destination.isEmpty ? "a destination" : destination)
         case "tool.blocked":
-            return (tool.isEmpty ? "tool call" : tool) + " blocked" + (reason.isEmpty ? "" : ": \(reason)")
+            // The verdict without the advice written for the agent, and the
+            // rules it names said once ("Bash blocked by DefenseClaw rule
+            // ID: Title").
+            let name = tool.isEmpty ? "tool call" : tool
+            let verdict = SandboxVerdict.reason(reason)
+            if let subject = SandboxVerdict.subject(verdict) {
+                return "\(name) blocked by DefenseClaw" + (subject.isEmpty ? "" : " \(subject)")
+            }
+            if verdict.hasPrefix("Blocked by ") {
+                return "\(name) blocked by \(verdict.dropFirst("Blocked by ".count))"
+            }
+            return "\(name) blocked" + (verdict.isEmpty ? "" : ": \(verdict)")
         case "tool.asked":
-            return (tool.isEmpty ? "tool call" : tool) + " asked for your confirmation" + (reason.isEmpty ? "" : ": \(reason)")
+            var verdict = SandboxVerdict.reason(reason)
+            if let subject = SandboxVerdict.subject(verdict) {
+                verdict = subject.isEmpty ? "DefenseClaw policy" : "DefenseClaw \(subject)"
+            }
+            return (tool.isEmpty ? "tool call" : tool) + " asked for your confirmation" + (verdict.isEmpty ? "" : ": \(verdict)")
         default:
             return text.isEmpty ? (reason.isEmpty ? kind : reason) : text
         }
@@ -449,6 +838,49 @@ struct SandboxActivity: Identifiable, Sendable, Hashable {
     }
 }
 
+/// What the unblock and always-allow dialogs say (sandbox_panel._sandbox_unblock
+/// and _sandbox_decide). A managed computer's daemon ends a session unblock
+/// at the sandbox's next start and keeps an "always" one in the
+/// organization's gateway, not in config.yaml (#1205, GAP-0435), so the
+/// texts differ there. `key` is `sandbox.egress.unblocked` as the user's
+/// config.yaml spells it.
+enum SandboxUnblockText {
+    /// Why it was blocked, so the user knows what the unblock lifts.
+    static func blocked(why: String) -> String {
+        why.isEmpty ? "DefenseClaw blocked this destination." : "DefenseClaw blocked this destination: \(why)"
+    }
+
+    static func onlyHere(managed: Bool) -> String {
+        managed
+            ? "Lifts the block for this session of the sandbox; it ends when the sandbox starts again."
+            : "Lifts the block for this sandbox until it is deleted."
+    }
+
+    static func everywhere(managed: Bool, key: String) -> String {
+        managed
+            ? "Your organization's DefenseClaw gateway keeps it for every sandbox of yours while your organization's "
+                + "policy allows it; private networks stay closed."
+            : "Adds the host to \(key); private networks stay closed."
+    }
+
+    /// The second confirmation before an unblock in every sandbox.
+    static func confirmEverywhere(managed: Bool, key: String) -> String {
+        (managed
+            ? "Every sandbox of yours, now and future, may reach it while your organization's policy allows it "
+                + "(kept by your organization's DefenseClaw gateway). "
+            : "Every sandbox, now and future, may reach it (\(key)). ")
+            + "Private networks and this machine stay closed."
+    }
+
+    /// The confirmation before an ask is approved for every future sandbox.
+    static func alwaysAllow(managed: Bool, key: String) -> String {
+        managed
+            ? "Every future sandbox of yours may reach it too (kept by your organization's DefenseClaw gateway "
+                + "while your organization's policy allows it)."
+            : "Every future sandbox may reach it too (\(key))."
+    }
+}
+
 /// One notification the app should post for new activity.
 struct SandboxNotification: Sendable, Hashable {
     enum Kind: String, Sendable { case blocked, ask, finding }
@@ -463,8 +895,13 @@ struct SandboxNotification: Sendable, Hashable {
 
 /// The Sandboxes snapshot the menu bar, Overview and panel share.
 struct SandboxSnapshot: Sendable {
-    static let feedLimit = 200
+    /// The feed keeps this many events, as the TUI's does (FEED_LIMIT); the
+    /// daemon's own buffer is the history.
+    static let feedLimit = 500
     static let notifyWindow: TimeInterval = 60
+    /// How long a live policy change stays on the panel as a chip
+    /// (POLICY_CHIP_SECONDS).
+    static let policyChipSeconds: TimeInterval = 90
     /// The Asks card with nothing waiting, as the TUI says it (NO_ASKS_TEXT):
     /// what asks depends on each sandbox's pack.
     static let noAsksText = "No asks are waiting. An ask appears when a program connects around DefenseClaw's proxy: "
@@ -486,12 +923,120 @@ struct SandboxSnapshot: Sendable {
     /// raises one notification a minute, not one per connection.
     var notifiedBlocks: [String: Date] = [:]
     var notifiedAsks: Set<String> = []
+    /// A live change of the caller's managed policy seen while the app ran:
+    /// when, and what changed (the chip).
+    var policyChangedAt: Date?
+    var policyChangeNote = ""
 
+    /// off, unavailable, unreachable, waiting or ready
+    /// (SandboxesPanelModel.state).
     var state: String {
         if !status.loaded { return error.isEmpty ? "waiting" : "unreachable" }
         if !status.enabled { return "off" }
-        if !status.available { return "unavailable" }
+        // A profile that refuses the account closes sandboxes whatever the
+        // daemon's OpenShell can do (Go Status.ManagedOff).
+        if !status.available || status.accountDenied { return "unavailable" }
         return "ready"
+    }
+
+    /// The computer is managed: the daemon answers with the caller's own
+    /// policy, and nothing about it is read from config.yaml.
+    var managed: Bool { status.managed != nil }
+
+    /// Why sandboxes are off or unavailable on a managed computer: no setup
+    /// advice, and nothing about another account
+    /// (SandboxesPanelModel.managed_off_text). The order is Go
+    /// Status.ManagedOff's: the organization's switch, the account's
+    /// profile, the install, then another account's gateway.
+    var managedOffText: String {
+        guard let current = status.managed else { return "" }
+        let unavailable = Self.withoutFinalPeriod(current.unavailable)
+        var text: String
+        if current.accountDenied, unavailable != SandboxManagedText.organizationOffReason {
+            let reason = SandboxManagedText.accountNotAllowedReason
+            text = reason.prefix(1).uppercased() + reason.dropFirst()
+        } else if !current.unavailable.isEmpty {
+            text = "Sandboxes aren't available on this computer: \(current.unavailable)"
+        } else if !status.gatewayElsewhere.isEmpty {
+            text = "Sandboxes aren't available for your account right now: another account is using them"
+        } else {
+            text = "Sandboxes are off on this computer; your organization manages this setting"
+        }
+        if unavailable == SandboxManagedText.setupChangingNotice {
+            // A notice that clears by itself: retry, with no exception to
+            // ask IT for (GAP-0187).
+            while text.hasSuffix(".") { text.removeLast() }
+            return text + "."
+        }
+        let contact = current.requestAccess.trimmingCharacters(in: .whitespaces)
+        return text + ". " + (contact.isEmpty
+            ? "Need an exception? Please contact your IT help desk."
+            : "Need an exception? Contact \(contact)")
+    }
+
+    private static func withoutFinalPeriod(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespaces)
+        while out.hasSuffix(".") { out.removeLast() }
+        return out
+    }
+
+    /// What an action that needs sandboxes says while they are off
+    /// (SandboxesPanelModel.off_hint).
+    var offHint: String {
+        if managed { return managedOffText }
+        if !status.gatewayElsewhere.isEmpty {
+            return "Sandboxes are off for this account: another account runs this machine's OpenShell gateway; "
+                + "see: defenseclaw sandbox doctor"
+        }
+        return "Sandboxes are off; run Setup → Sandbox first"
+    }
+
+    /// The chip for a live policy change, or "" once it is old
+    /// (SandboxesPanelModel.policy_chip).
+    func policyChip(now: Date = Date()) -> String {
+        guard let policyChangedAt, managed,
+              now.timeIntervalSince(policyChangedAt) <= Self.policyChipSeconds else { return "" }
+        return "policy changed: \(policyChangeNote)"
+    }
+
+    /// The panel's one policy line on a managed computer, or ""
+    /// (SandboxesPanelModel.policy_line; the TUI's "e explains" is the
+    /// Mac's "Your policy…" button).
+    func policyLine(now: Date = Date()) -> String {
+        guard let current = status.managed else { return "" }
+        var name = current.profile.isEmpty ? "your organization's policy" : current.profile
+        if current.provisional { name += " (provisional: your directory couldn't be reached)" }
+        var parts = ["Your policy: \(name)"]
+        let ago = SandboxFormat.ago(current.updatedAt, now: now)
+        if !ago.isEmpty { parts.append("updated \(ago)") }
+        let chip = policyChip(now: now)
+        if !chip.isEmpty { parts.append("● \(chip)") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The line under the headline: the caller's own policy on a managed
+    /// computer (the daemon's answer, never the local file), else the
+    /// organization policy config.yaml sets (SandboxesPanelModel.admin_line).
+    func adminLine(now: Date = Date()) -> String {
+        if managed { return policyLine(now: now) }
+        guard status.adminConfigured else { return "" }
+        return "Organization policy: \(status.adminDetail.isEmpty ? status.adminAuthority : status.adminDetail)"
+    }
+
+    /// Remember a policy that changed while the app ran (a regroup, an
+    /// update). The first sight of a policy is no change; neither is a
+    /// digest that comes and goes with the daemon
+    /// (SandboxesPanelModel._note_policy_change).
+    private mutating func notePolicyChange(before: SandboxManagedPolicy?, after: SandboxManagedPolicy?, at now: Date) {
+        guard let before, let after, !before.effectiveDigest.isEmpty, !after.effectiveDigest.isEmpty,
+              before.effectiveDigest != after.effectiveDigest else { return }
+        policyChangedAt = now
+        if before.profile != after.profile {
+            let floor = "organization floor"
+            policyChangeNote = "\(before.profile.isEmpty ? floor : before.profile) → \(after.profile.isEmpty ? floor : after.profile)"
+        } else {
+            policyChangeNote = "updated"
+        }
     }
 
     var active: [SandboxRow] { sandboxes.filter(\.running) }
@@ -523,7 +1068,9 @@ struct SandboxSnapshot: Sendable {
 
     /// Mark earlier blocks of `host` as lifted: in `sandbox`, or with
     /// `always` in every sandbox. A later block arrives as a new event.
-    mutating func markUnblocked(sandbox: String, host: String, always: Bool) {
+    /// `liftedBy` is what the feed row says instead of offering Unblock
+    /// ("unblocked", "approved").
+    mutating func markUnblocked(sandbox: String, host: String, always: Bool, liftedBy: String = "unblocked") {
         guard !host.isEmpty else { return }
         for index in activity.indices {
             let event = activity[index]
@@ -531,10 +1078,112 @@ struct SandboxSnapshot: Sendable {
                   SandboxFormat.hostMatches(host, event.host) else { continue }
             activity[index].unblocked = true
             activity[index].unblockable = false
+            activity[index].liftedBy = liftedBy
+        }
+    }
+
+    /// Blocked destinations still in force, newest first, in `sandbox` when
+    /// one is named (SandboxesPanelModel.current_blocks).
+    func currentBlocks(sandbox: String = "") -> [SandboxActivity] {
+        recentBlocks.filter { sandbox.isEmpty || $0.sandbox == sandbox }
+    }
+
+    /// Why the newest block of `host` (in `sandbox`, when named) happened,
+    /// for the unblock dialog (SandboxesPanelModel.block_explanation).
+    func blockExplanation(sandbox: String, host: String) -> String {
+        currentBlocks(sandbox: sandbox)
+            .first { SandboxFormat.hostMatches(host, $0.host) && !$0.explanation.isEmpty }?.explanation ?? ""
+    }
+
+    /// A block of a host `sandbox.egress.unblocked` lists, while the
+    /// organization turns unblocks off
+    /// (SandboxesPanelModel.saved_unblock_ignored).
+    func savedUnblockIgnored(_ event: SandboxActivity, admin: SandboxAdminPolicy, savedUnblocks: [String]) -> Bool {
+        admin.unblockRefused && event.isBlockedDestination
+            && savedUnblocks.contains { SandboxFormat.hostMatches($0, event.host) }
+    }
+
+    /// What a feed row says after its summary when Unblock is not the
+    /// answer: who lifted the block, or that the organization ignores the
+    /// saved unblock (SandboxesPanelModel._feed_suffix; "u unblocks" is the
+    /// Mac's Unblock menu).
+    func feedNote(_ event: SandboxActivity, admin: SandboxAdminPolicy, savedUnblocks: [String]) -> String {
+        if event.unblocked { return event.liftedBy.isEmpty ? "unblocked" : event.liftedBy }
+        if savedUnblockIgnored(event, admin: admin, savedUnblocks: savedUnblocks) { return admin.unblockIgnored }
+        return ""
+    }
+
+    /// Whether Unblock lifts this feed row: a blocked destination still in
+    /// force that the organization lets the user lift
+    /// (SandboxesPanelModel.unblock_offered).
+    func unblockOffered(_ event: SandboxActivity, admin: SandboxAdminPolicy) -> Bool {
+        event.isBlockedDestination && event.unblockable && !event.unblocked
+            && !admin.unblockRefused && sandboxExists(event.sandbox)
+    }
+
+    /// One feed event's detail rows, in the TUI's order (detail_pairs,
+    /// Activity view): what happened, why, who decided a tool verdict, and
+    /// whether (and why not) the block can be lifted.
+    func activityDetailPairs(
+        _ event: SandboxActivity, admin: SandboxAdminPolicy, savedUnblocks: [String]
+    ) -> [(String, String)] {
+        var pairs: [(String, String)] = [
+            ("Time", event.time.map { ISO8601DateFormatter().string(from: $0) } ?? "—"),
+            ("Sandbox", event.sandbox.isEmpty ? "—" : event.sandbox),
+            ("Event", event.kind),
+            ("Summary", event.summary),
+        ]
+        if !event.host.isEmpty { pairs.append(("Destination", SandboxFormat.hostPort(event.host, event.port))) }
+        let category = SandboxReasonLabels.label(event.category)
+        if !category.isEmpty { pairs.append(("Category", category)) }
+        let reason = event.isToolVerdict ? SandboxVerdict.reason(event.reason) : SandboxReasonLabels.label(event.reason)
+        if !reason.isEmpty, reason != category { pairs.append(("Reason", reason)) }
+        if event.isToolVerdict { pairs.append(("Decided by", Self.toolBlockDecidedBy)) }
+        if event.isBlockedDestination {
+            let unblock: String
+            if event.unblocked {
+                unblock = "\(event.liftedBy.isEmpty ? "unblocked" : event.liftedBy) since"
+            } else if savedUnblockIgnored(event, admin: admin, savedUnblocks: savedUnblocks) {
+                unblock = "\(admin.unblockIgnored); \(admin.unblockNext)"
+            } else if admin.unblockRefused {
+                unblock = "\(sandboxAdminMessage); \(admin.unblockNext)"
+            } else if event.unblockable {
+                unblock = sandboxExists(event.sandbox) ? "available: use Unblock" : "\(event.sandbox) no longer exists"
+            } else if event.port == SandboxReasonLabels.sshPort {
+                unblock = "no unblock opens SSH: use an HTTPS remote"
+            } else {
+                unblock = "not unblockable here (private networks, metadata and your organization's blocks)"
+            }
+            pairs.append(("Unblock", unblock))
+        }
+        return pairs
+    }
+
+    /// TOOL_BLOCK_DECIDED_BY: DefenseClaw's rules decided a tool verdict,
+    /// not the egress policy, so no unblock changes it.
+    static let toolBlockDecidedBy = "DefenseClaw's guardrail rules, which Unblock does not change (see: defenseclaw policy list)"
+
+    /// The sandbox that mounts `folder` (or a folder inside or around it)
+    /// live, stopped or not (SandboxesPanelModel.live_mount_holder). A
+    /// folder takes one live mount (two would each undo the other's work),
+    /// so the daemon refuses a second (sandboxcli.liveMountHolder).
+    func liveMountHolder(folder: String) -> SandboxRow? {
+        guard !folder.isEmpty else { return nil }
+        let target = SandboxFormat.realPath((folder as NSString).expandingTildeInPath)
+        return sandboxes.sorted { $0.name < $1.name }.first { row in
+            guard row.workdirMode == "mount", !row.project.isEmpty, row.phase != "deleted" else { return false }
+            return SandboxFormat.pathsOverlap(target, SandboxFormat.realPath(row.project))
         }
     }
 
     var headline: String {
+        // A managed computer says why in the organization's terms, with no
+        // setup advice and nothing about another account
+        // (SandboxesPanelModel.headline).
+        if let current = status.managed, state == "off" || (state == "unavailable"
+            && (!current.unavailable.isEmpty || !status.gatewayElsewhere.isEmpty || status.accountDenied)) {
+            return managedOffText
+        }
         switch state {
         case "waiting": return "Loading sandboxes…"
         case "unreachable": return "The DefenseClaw daemon is not answering: \(error)"
@@ -558,6 +1207,7 @@ struct SandboxSnapshot: Sendable {
 
     /// Replace the REST part of the snapshot after a successful refresh.
     mutating func apply(status newStatus: SandboxStatus, sandboxes rows: [SandboxRow]?, asks newAsks: [SandboxAsk]?, at now: Date = Date()) {
+        notePolicyChange(before: status.managed, after: newStatus.managed, at: now)
         status = newStatus
         if let rows {
             sandboxes = rows.sorted { lhs, rhs in
@@ -616,6 +1266,11 @@ struct SandboxSnapshot: Sendable {
                 // Reason is the scope: "always" lifts the host everywhere.
                 markUnblocked(sandbox: event.sandbox, host: event.host, always: event.reason == "always")
             }
+            if event.kind == "approval.resolved", !event.host.isEmpty, Self.approved(event) {
+                // OpenShell now allows the host: its earlier blocks in that
+                // sandbox are resolved (SandboxesPanelModel.add_events).
+                markUnblocked(sandbox: event.sandbox, host: event.host, always: false, liftedBy: "approved")
+            }
             activity.append(event)
             if event.kind == "approval.resolved", !event.approvalID.isEmpty {
                 asks.removeAll { $0.id == event.approvalID }
@@ -627,6 +1282,15 @@ struct SandboxSnapshot: Sendable {
             activity.removeFirst(activity.count - Self.feedLimit)
         }
         return out
+    }
+
+    /// Whether an approval.resolved event says OpenShell applied the
+    /// approval (sandbox_state._approved): its reason is then who approved
+    /// it (manager.actorOperator, actorAutomatic); a rejection or a failed
+    /// apply carries another reason.
+    static func approved(_ event: SandboxActivity) -> Bool {
+        ["operator", "automatic"].contains(event.reason)
+            && event.message.trimmingCharacters(in: .whitespaces).hasPrefix("approved")
     }
 
     private mutating func notification(for event: SandboxActivity, now: Date) -> SandboxNotification? {
@@ -677,6 +1341,26 @@ struct SandboxSnapshot: Sendable {
                 id: "sandbox-finding-\(event.seq)",
                 title: "\(event.sandbox.isEmpty ? "A sandbox" : event.sandbox): hooks are not reaching DefenseClaw",
                 body: event.summary,
+                sandbox: event.sandbox
+            )
+        // The TUI toasts these two as well (SandboxesPanelModel._notice_for):
+        // hooks that answer again end the "every tool call is blocked"
+        // state, and a tool call that ran without a DefenseClaw verdict is
+        // the one finding that means the hooks were bypassed.
+        case "finding" where event.reason == "hooks_restored":
+            return SandboxNotification(
+                kind: .finding,
+                id: "sandbox-finding-\(event.seq)",
+                title: "\(event.sandbox.isEmpty ? "A sandbox" : event.sandbox): hooks are reaching DefenseClaw again",
+                body: event.summary,
+                sandbox: event.sandbox
+            )
+        case "finding" where event.reason == "hook_tamper":
+            return SandboxNotification(
+                kind: .finding,
+                id: "sandbox-finding-\(event.seq)",
+                title: "\(event.sandbox.isEmpty ? "A sandbox" : event.sandbox): hook tamper",
+                body: event.summary + (event.summary.hasSuffix(".") ? "" : ".") + " Open the sandbox in DefenseClaw for details.",
                 sandbox: event.sandbox
             )
         default:
@@ -941,6 +1625,94 @@ enum SandboxFormat {
         return pattern == host
     }
 
+    /// triage.IsHostLocal (sandbox_state._host_local): this machine's names
+    /// and loopback or unspecified addresses.
+    static func isHostLocal(_ host: String) -> Bool {
+        let text = normalizeHost(host)
+        if ["localhost", SandboxReasonLabels.openShellHostAlias, "host.docker.internal", "gateway.docker.internal"].contains(text) {
+            return true
+        }
+        if text.hasSuffix(".localhost") { return true }
+        guard let address = ipAddress(text) else { return false }
+        switch address {
+        case .v4(let octets):
+            return octets[0] == 127 || octets.allSatisfy { $0 == 0 }
+        case .v6(let bytes):
+            // ::1 and ::
+            return bytes.dropLast().allSatisfy { $0 == 0 } && bytes[15] <= 1
+        }
+    }
+
+    /// sandbox_state._ip_literal: an IPv4 or IPv6 address rather than a name.
+    static func isIPLiteral(_ host: String) -> Bool {
+        ipAddress(normalizeHost(host)) != nil
+    }
+
+    enum IPAddress { case v4([UInt8]), v6([UInt8]) }
+
+    /// The address `text` spells, as Python's ipaddress.ip_address reads it:
+    /// a dotted quad or an IPv6 literal. An IPv4-mapped IPv6 address reads
+    /// as its IPv4 address, as the TUI unwraps it.
+    static func ipAddress(_ text: String) -> IPAddress? {
+        var v4 = in_addr()
+        if text.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return .v4(withUnsafeBytes(of: &v4) { Array($0) })
+        }
+        var v6 = in6_addr()
+        guard text.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
+            return .v4(Array(bytes[12...]))
+        }
+        return .v6(bytes)
+    }
+
+    /// os.path.realpath: the path with every symbolic link resolved. A part
+    /// that does not exist is kept as written under its resolved parent, as
+    /// Python's non-strict realpath does. (URL.resolvingSymlinksInPath drops
+    /// "/private" from /private/tmp and /private/var, which would count a
+    /// folder under /tmp as a top-level system directory.)
+    static func realPath(_ path: String) -> String {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        var existing = standardized
+        var missing: [String] = []
+        while true {
+            if let resolved = realpath(existing, nil) {
+                defer { free(resolved) }
+                let base = String(cString: resolved)
+                guard !missing.isEmpty else { return base }
+                return (base == "/" ? "" : base) + "/" + missing.reversed().joined(separator: "/")
+            }
+            guard existing != "/", !existing.isEmpty else { return standardized }
+            let url = URL(fileURLWithPath: existing)
+            missing.append(url.lastPathComponent)
+            existing = url.deletingLastPathComponent().path
+        }
+    }
+
+    /// sandbox_state._paths_overlap (workspace.Overlaps): the same folder,
+    /// or one inside the other.
+    static func pathsOverlap(_ a: String, _ b: String) -> Bool {
+        func trimmed(_ path: String) -> String {
+            var out = path
+            while out.count > 1, out.hasSuffix("/") { out.removeLast() }
+            return out
+        }
+        func prefix(_ root: String) -> String { (root == "/" ? "" : root) + "/" }
+        let a = trimmed(a), b = trimmed(b)
+        return a == b || a.hasPrefix(prefix(b)) || b.hasPrefix(prefix(a))
+    }
+
+    /// "2 min ago" for a time, or "" without one (sandbox_state._ago).
+    static func ago(_ when: Date?, now: Date = Date()) -> String {
+        guard let when else { return "" }
+        let seconds = Int(now.timeIntervalSince(when))
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(seconds / 60) min ago" }
+        if seconds < 48 * 3600 { return "\(seconds / 3600) h ago" }
+        return "\(seconds / 86400) days ago"
+    }
+
     /// A local wall-clock time, HH:MM:SS (or HH:MM), as the TUI's
     /// `.astimezone().strftime` renders the daemon's timestamps.
     static func clock(_ date: Date, seconds: Bool = true) -> String {
@@ -994,6 +1766,9 @@ enum SandboxDecoding {
             if (gateway["healthy"] as? Bool) == false { notes.append("unhealthy") }
             if !notes.isEmpty { out.gateway += " (\(notes.joined(separator: ", ")))" }
         }
+        out.backend = str(d["backend"]).trimmingCharacters(in: .whitespaces)
+        out.backends = list(d["backends"]).compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         out.pack = str(d["pack"])
         out.profile = str(d["profile"])
         let admin = dict(d["admin"])
@@ -1004,7 +1779,43 @@ enum SandboxDecoding {
         out.running = int(d["running"])
         out.pendingApprovals = int(d["pending_approvals"])
         out.gatewayElsewhere = str(d["gateway_elsewhere"])
+        out.managed = managed(d["managed"])
         return out
+    }
+
+    /// The status's `managed` object, or nil when the computer is not
+    /// managed (sandbox_state.decode_managed). Every text the organization
+    /// wrote goes through SandboxText.safe, the contact cut to the length
+    /// every surface shows.
+    static func managed(_ raw: Any?) -> SandboxManagedPolicy? {
+        guard let d = raw as? [String: Any] else { return nil }
+        func safe(_ key: String, limit: Int = 0) -> String { SandboxText.safe(str(d[key]), limit: limit) }
+        return SandboxManagedPolicy(
+            profile: safe("profile"),
+            description: safe("description"),
+            provisional: truthy(d["provisional"]),
+            effectiveDigest: str(d["effective_digest"]),
+            updatedAt: DCDates.parse(d["updated_at"]),
+            requestAccess: safe("request_access", limit: SandboxText.maxRequestAccessBytes),
+            installMode: safe("install_mode"),
+            driver: safe("driver"),
+            openShellVersion: safe("openshell_version"),
+            pendingRestart: truthy(d["pending_restart"]),
+            unavailable: safe("unavailable"),
+            // Only an explicit true refuses the account.
+            accountDenied: (d["account_denied"] as? Bool) == true
+        )
+    }
+
+    /// Python truthiness for a decoded JSON value, as the TUI's `bool(...)`
+    /// reads the daemon's switches.
+    static func truthy(_ raw: Any?) -> Bool {
+        if let flag = raw as? Bool { return flag }
+        if let number = raw as? NSNumber { return number.doubleValue != 0 }
+        if let text = raw as? String { return !text.isEmpty }
+        if let items = raw as? [Any] { return !items.isEmpty }
+        if let map = raw as? [String: Any] { return !map.isEmpty }
+        return false
     }
 
     static func sandboxes(from json: Any?) -> [SandboxRow] {
@@ -1022,6 +1833,7 @@ enum SandboxDecoding {
         row.name = name
         row.harness = str(d["harness"])
         row.harnessName = str(d["harness_name"])
+        row.backend = str(d["backend"]).trimmingCharacters(in: .whitespaces)
         row.phase = str(d["phase"]).lowercased()
         row.pack = str(d["pack"])
         row.profile = str(d["profile"])
@@ -1093,6 +1905,7 @@ enum SandboxDecoding {
             let d = dict(raw)
             let id = str(d["id"])
             guard !id.isEmpty else { return nil }
+            let endpointHosts = list(d["endpoints"]).map { str(dict($0)["host"]) }.filter { !$0.isEmpty }
             return SandboxAsk(
                 id: id,
                 sandbox: str(d["sandbox"]),
@@ -1109,7 +1922,11 @@ enum SandboxDecoding {
                 reason: str(d["reason"]),
                 rationale: str(d["rationale"]),
                 status: str(d["status"]),
-                createdAt: DCDates.parse(d["created_at"])
+                createdAt: DCDates.parse(d["created_at"]),
+                endpointHosts: endpointHosts,
+                allowedIPs: list(d["allowed_ips"]).map { str($0) }.filter { !$0.isEmpty },
+                securityNotes: str(d["security_notes"]),
+                hitCount: int(d["hit_count"])
             )
         }
     }
@@ -1159,23 +1976,29 @@ enum SandboxDecoding {
     }
 }
 
-/// openshell.* config keys an administrator constrains, with the reason
-/// (mirrors openshell_admin_locks in tui/panels/setup.py).
+/// The sandbox config keys an administrator constrains, with the reason
+/// (mirrors openshell_admin_locks in tui/panels/setup.py at runtime 1.0.13).
+/// Keys are named in the config_version 10 shape (`sandbox.*`); the caller
+/// spells them for an older runtime (SandboxConfigKeys.runtimeKey).
 enum SandboxAdminLocks {
     static let lockedConfigKeys: [String: [String]] = [
-        "pack": ["openshell.pack", "openshell.pack_dir"],
-        "profile": ["openshell.profile"],
-        "yolo": ["openshell.yolo"],
-        "workdir.mode": ["openshell.workdir.mode"],
-        "workdir.unmask": ["openshell.workdir.unmask"],
-        "mcp.import": ["openshell.mcp.import"],
-        "mcp.host_ports": ["openshell.mcp.host_ports"],
-        "resources": ["openshell.resources.cpu", "openshell.resources.memory"],
+        "pack": ["sandbox.pack", "sandbox.pack_dir"],
+        "profile": ["sandbox.profile"],
+        "yolo": ["sandbox.yolo"],
+        "workdir.mode": ["sandbox.workdir.mode"],
+        "workdir.unmask": ["sandbox.workdir.unmask"],
+        "mcp.import": ["sandbox.mcp.import"],
+        "mcp.host_ports": ["sandbox.mcp.host_ports"],
+        "resources": ["sandbox.resources.cpu", "sandbox.resources.memory"],
     ]
 
-    /// `admin` is the openshell.admin mapping as scalars ("true"/"false") and
-    /// lists; `managed` marks an administrator-owned config.yaml.
-    static func locks(admin: [String: Any], managed: Bool, keys: [String]) -> [String: String] {
+    /// `admin` is the sandbox.admin mapping as scalars ("true"/"false") and
+    /// lists; `managed` marks an administrator-owned config.yaml; `adminKey`
+    /// is the admin block as the user's file spells it (`openshell.admin` in
+    /// a config_version 9 file).
+    static func locks(
+        admin: [String: Any], managed: Bool, keys: [String], adminKey: String = "sandbox.admin"
+    ) -> [String: String] {
         if managed {
             return Dictionary(uniqueKeysWithValues: keys.map { ($0, "config.yaml is administrator-owned (managed_enterprise)") })
         }
@@ -1192,21 +2015,21 @@ enum SandboxAdminLocks {
             return (admin[key] as? String)?.lowercased() == "true"
         }
         if let required = admin["required_pack"] as? String, !required.isEmpty {
-            lock(["openshell.pack", "openshell.pack_dir"], "your organization requires the \(required) pack")
+            lock(["sandbox.pack", "sandbox.pack_dir"], "your organization requires the \(required) pack")
         }
-        if isFalse("allow_yolo") { lock(["openshell.yolo"], "skip-permissions mode is not allowed") }
-        if isFalse("allow_mount") { lock(["openshell.workdir.mode"], "your organization requires copy mode") }
-        if isFalse("allow_host_ports") { lock(["openshell.mcp.host_ports"], "opening host ports is not allowed") }
+        if isFalse("allow_yolo") { lock(["sandbox.yolo"], "skip-permissions mode is not allowed") }
+        if isFalse("allow_mount") { lock(["sandbox.workdir.mode"], "your organization requires copy mode") }
+        if isFalse("allow_host_ports") { lock(["sandbox.mcp.host_ports"], "opening host ports is not allowed") }
         if isFalse("allow_unblock") {
-            lock(["openshell.egress.allow", "openshell.egress.unblocked", "openshell.egress.feed"],
+            lock(["sandbox.egress.allow", "sandbox.egress.unblocked", "sandbox.egress.feed"],
                  "unblocking and allow entries are not allowed")
         }
         if isTrue("block_large_uploads") {
-            lock(["openshell.egress.block_large_uploads"], "your organization blocks large uploads to first-seen hosts")
+            lock(["sandbox.egress.block_large_uploads"], "your organization blocks large uploads to first-seen hosts")
         }
         for entry in (admin["locked"] as? [String]) ?? [] {
             if let targets = lockedConfigKeys[entry] {
-                lock(targets, "locked by your organization (openshell.admin.locked: \(entry))")
+                lock(targets, "locked by your organization (\(adminKey).locked: \(entry))")
             }
         }
         return out

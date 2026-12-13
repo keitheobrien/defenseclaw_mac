@@ -15,7 +15,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Logs panel (spec §9.8): four source streams, filter chips (severity /
-// action / event type / presets ported from FILTER_PRESETS), live tail.
+// action / event type / presets ported from FILTER_PRESETS), live tail, the
+// labelled detail rows of a canonical event, and the retained judge
+// responses of the Verdicts stream (tui/panels/logs.py).
 
 import SwiftUI
 
@@ -23,7 +25,7 @@ struct LogsView: View {
     @Environment(AppState.self) private var appState
     @State private var stream: LogStream = .gateway
     @State private var preset: LogPreset = .noNoise
-    @State private var severityFloor: Severity? = nil
+    @State private var severityFilter: LogSeverityFilter = .all
     @State private var actionFilter = "all"
     @State private var eventTypeFilter = "all"
     @State private var search = ""
@@ -41,6 +43,7 @@ struct LogsView: View {
     /// callbacks cannot invalidate the List while it is laying out rows.
     @State private var scrollFollow = ScrollFollowState()
     @State private var showRedactionPolicy = false
+    @State private var showJudgeHistory = false
 
     @MainActor
     private final class ScrollFollowState {
@@ -64,20 +67,37 @@ struct LogsView: View {
     ].compactMap { try? NSRegularExpression(pattern: $0) }
     private static let whitespaceExpression = try? NSRegularExpression(pattern: #"\s+"#)
 
+    /// The TUI's own chip values match exactly
+    /// (gateway_log_views.py::_matches_structured_filters); the Mac's extra
+    /// options keep their substring match.
+    private static let exactActions: Set<String> = ["block", "alert", "confirm", "allow"]
+    private static let exactEventTypes: Set<String> = [
+        "verdict", "judge", "lifecycle", "error", "diagnostic", "scan", "scan_finding", "activity",
+    ]
+
     private func applyFilter() {
-        let query = search.lowercased()
+        // The same `connector:<name>` token as Audit and Alerts
+        // (tui/panels/logs.py::line_matches_current_filter); the rest of the
+        // query stays one free-text needle.
+        let parsed = AlertRow.splitConnectorToken(search)
+        let query = parsed.remaining
         filtered = rows.filter { row in
             if !appState.connectorFilterAllows(row.connector) { return false }
             guard preset.matches(row) else { return false }
-            if let severityFloor, row.severity < severityFloor { return false }
-            if actionFilter != "all", !row.action.lowercased().contains(actionFilter) { return false }
-            // "scan" must not swallow "scan_finding" — those are distinct
-            // TUI event-type chips; everything else keeps fuzzy matching.
-            if eventTypeFilter == "scan" {
-                if row.eventType.lowercased() != "scan" { return false }
-            } else if eventTypeFilter != "all", !row.eventType.lowercased().contains(eventTypeFilter) {
-                return false
+            if !severityFilter.matches(rawSeverity: row.rawSeverity, bucket: row.severity) { return false }
+            if actionFilter != "all" {
+                let action = row.action.lowercased()
+                let matches = Self.exactActions.contains(actionFilter) ? action == actionFilter : action.contains(actionFilter)
+                if !matches { return false }
             }
+            if eventTypeFilter != "all" {
+                let type = row.eventType.lowercased()
+                let matches = Self.exactEventTypes.contains(eventTypeFilter) ? type == eventTypeFilter : type.contains(eventTypeFilter)
+                if !matches { return false }
+            }
+            if !parsed.connector.isEmpty,
+               !row.connector.lowercased().contains(parsed.connector),
+               !row.message.lowercased().contains(parsed.connector) { return false }
             if !query.isEmpty, !row.message.lowercased().contains(query),
                !row.rawJSON.lowercased().contains(query) { return false }
             return true
@@ -142,7 +162,7 @@ struct LogsView: View {
         .task(id: appState.health.fetchedAt) { await load() } // pulse-fed
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in reload() }
         .onChange(of: preset) { _, _ in applyFilter() }
-        .onChange(of: severityFloor) { _, _ in applyFilter() }
+        .onChange(of: severityFilter) { _, _ in applyFilter() }
         .onChange(of: actionFilter) { _, _ in applyFilter() }
         .onChange(of: eventTypeFilter) { _, _ in applyFilter() }
         .onChange(of: search) { _, _ in applyFilter() }
@@ -151,6 +171,16 @@ struct LogsView: View {
             guard applyPendingPanelRequest() else { return }
             Task { await load(force: true) }
         }
+    }
+
+    /// TUI `J` on Logs → Verdicts: the retained judge responses.
+    private var judgeHistoryButton: some View {
+        Button("Judge Responses…") { showJudgeHistory = true }
+            .controlSize(.small)
+            .help("Show the most recent retained LLM judge responses")
+            .sheet(isPresented: $showJudgeHistory) {
+                JudgeHistorySheet().environment(appState)
+            }
     }
 
     private var redactionButton: some View {
@@ -170,11 +200,13 @@ struct LogsView: View {
                 HStack(spacing: 12) {
                     streamPicker.frame(maxWidth: 440)
                     Spacer()
+                    if stream == .verdicts { judgeHistoryButton }
                     redactionButton
                     ConnectorFilterChip(names: appState.activeConnectorNames, selection: $state.connectorFilter)
                 }
                 HStack(spacing: 10) {
                     streamPicker.frame(maxWidth: .infinity)
+                    if stream == .verdicts { judgeHistoryButton }
                     redactionButton
                     ConnectorFilterChip(names: appState.activeConnectorNames, selection: $state.connectorFilter)
                 }
@@ -224,12 +256,11 @@ struct LogsView: View {
         .onChange(of: stream) { _, _ in Task { await load(force: true) } }
     }
 
+    /// The TUI's severity chips: one exact severity, or High+
+    /// (gateway_log_views.py SEVERITY_FILTERS).
     private var severityPicker: some View {
-        Picker("Severity ≥", selection: $severityFloor) {
-            Text("Any severity").tag(Optional<Severity>.none)
-            ForEach([Severity.critical, .high, .medium, .low], id: \.self) {
-                Text("≥ \($0.rawValue)").tag(Optional($0))
-            }
+        Picker("Severity", selection: $severityFilter) {
+            ForEach(LogSeverityFilter.allCases) { Text($0.title).tag($0) }
         }
     }
 
@@ -400,6 +431,14 @@ struct LogsView: View {
                     ("Connector", item.row.connector),
                     ("Occurrences", "\(item.count)"),
                 ].filter { !$0.1.isEmpty })
+                if !item.row.fields.isEmpty {
+                    // The labelled rows of a canonical event: its stage, the
+                    // ids that correlate it with Audit and Alerts, and the
+                    // outcome fields (gateway_log_views.py::detail_pairs).
+                    Divider()
+                    Text("Event Fields").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    KeyValueGrid(pairs: item.row.fields.map { ($0.label, $0.value) })
+                }
                 Divider()
                 Text("Raw Event").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Text(item.row.rawJSON)
@@ -445,7 +484,7 @@ struct LogsView: View {
         preset = request.preset
         actionFilter = request.actionFilter
         eventTypeFilter = request.eventTypeFilter
-        severityFloor = nil
+        severityFilter = .all
         search = ""
         stream = request.stream
         autoScroll = true

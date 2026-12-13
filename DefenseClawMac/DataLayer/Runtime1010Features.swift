@@ -14,6 +14,8 @@ struct RuntimeFeatureField: Identifiable {
     var hint = ""
     var positional = false
     var repeated = false
+    /// A switch without a value: "true" sends `--key`, anything else nothing.
+    var flag = false
     var id: String { key }
 }
 
@@ -36,6 +38,14 @@ struct RuntimeFeatureAction: Identifiable {
                 return "Choose a supported value for \(field.label.lowercased())."
             }
             if value.contains("\0") { return "Remove the null character from \(field.label.lowercased())." }
+            // An agent name goes to the launcher as an argument: only the
+            // shape `substrate list` prints (substrate_state._NAME, or
+            // `atespace/name` when two agents share a name), never
+            // something a command line could read as a flag.
+            if id.hasPrefix("substrate-"), field.key == "name", !value.isEmpty,
+               value.range(of: Runtime1010Features.substrateRefPattern, options: .regularExpression) == nil {
+                return "Enter the agent's name as the list shows it: letters, digits, '.', '_' and '-'."
+            }
             if field.key.hasSuffix("-env"), !value.isEmpty,
                value.range(of: #"^[A-Z_][A-Z0-9_]*$"#, options: .regularExpression) == nil {
                 return "Enter an environment variable name, not a credential."
@@ -62,6 +72,15 @@ struct RuntimeFeatureAction: Identifiable {
            ["groups", "users", "connectors", "agents", "categories", "severity-at-least"].allSatisfy({ values[$0, default: ""].isEmpty }) {
             return "Choose at least one rule selector, or name a profile overlay."
         }
+        if id == "rule-add" {
+            // cmd_routing rules add: --deny refuses the request, so it takes
+            // no --allow / --default; --message is only for --deny.
+            func filled(_ key: String) -> Bool { !values[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let deny = values["deny", default: "false"] == "true"
+            if deny, filled("allow") || filled("default") { return "A deny rule refuses the request; leave out the allowed and default aliases." }
+            if deny, filled("profile") { return "A profile overlay takes allowed and default aliases only." }
+            if !deny, filled("message") { return "A refusal message is only for a deny rule." }
+        }
         if configuration {
             guard let data = configurationValue(values).data(using: .utf8),
                   (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
@@ -82,7 +101,9 @@ struct RuntimeFeatureAction: Identifiable {
         for field in fields {
             let value = values[field.key, default: field.initial].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else { continue }
-            if field.positional { positional.append(value) }
+            if field.flag {
+                if value == "true" { options.append("--\(field.key)") }
+            } else if field.positional { positional.append(value) }
             else if field.repeated {
                 options += value.split(separator: "\n").map { "--\(field.key)=\($0.trimmingCharacters(in: .whitespaces))" }
             } else { options.append("--\(field.key)=\(value)") }
@@ -102,9 +123,14 @@ struct RuntimeFeatureAction: Identifiable {
         return String(data: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data(), encoding: .utf8) ?? ""
     }
 
-    func configKey(_ values: [String: String]) -> String {
+    /// The key handed to the runtime's `config get`/`config set`. A sandbox
+    /// setting is listed in its config_version 10 name (`sandbox.*`), which
+    /// runtime 1.0.12+ takes for a file of either version; an older runtime
+    /// is given the `openshell.*` name it knows.
+    func configKey(_ values: [String: String], runtimeVersion: String? = nil) -> String {
         if id == "routing-context" { return "routing.context" }
-        let setting = values["setting", default: ""]
+        let listed = values["setting", default: ""]
+        let setting = SandboxConfigKeys.runtimeKey(listed, runtimeVersion: runtimeVersion) ?? listed
         guard setting.hasPrefix("guardrail.cascade") else { return setting }
         var prefix = "guardrail"
         if let profile = values["profile"], !profile.isEmpty { prefix += ".profiles.\(profile)" }
@@ -135,7 +161,7 @@ enum Runtime1010Features {
         .init(id: "model-add", title: "Add model", help: "Give a provider model a routing alias. Store credentials in Setup → Credentials and supply only their environment variable names here.", arguments: ["routing", "models", "add"], fields: [text("name", "Alias", required: true, positional: true), text("provider", "Provider", required: true), text("model", "Model ID", required: true), text("base-url", "Base URL"), text("api-key-env", "API key environment name"), text("api", "API families", hint: "One per line: chat, messages, responses, converse, invoke.", repeated: true), text("capability", "Capabilities", hint: "One per line: tools, vision, thinking, long_context.", repeated: true)]),
         .init(id: "model-default", title: "Set default model", help: "Choose the alias used when no other model is selected.", arguments: ["routing", "models", "set-default"], fields: [text("name", "Alias", required: true, positional: true)]),
         .init(id: "model-remove", title: "Remove model", help: "Remove this model alias. Rules and budgets that still refer to it may prevent removal.", arguments: ["routing", "models", "remove"], fields: [text("name", "Alias", required: true, positional: true)]),
-        .init(id: "rule-add", title: "Add rule", help: "Rules are ordered. Match users, groups, connectors, agents, categories, or severity and choose allowed model aliases. Choose at least one selector, or name a profile overlay.", arguments: ["routing", "rules", "add"], fields: [text("id", "Rule ID", required: true, positional: true), text("groups", "Groups (comma separated)"), text("users", "Users (comma separated)"), text("connectors", "Connectors (comma separated)"), text("agents", "Agent identities (comma separated)"), text("categories", "Categories (comma separated)"), choice("severity-at-least", "Minimum severity", ["", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]), text("allow", "Allowed aliases (comma separated)"), text("default", "Default alias"), text("at", "Position (1 is first)"), text("profile", "Guardrail profile", hint: "Profile overlays accept allow/default only.")]),
+        .init(id: "rule-add", title: "Add rule", help: "Rules are ordered. Match users, groups, connectors, agents, categories, or severity and choose allowed model aliases. Choose at least one selector, or name a profile overlay.", arguments: ["routing", "rules", "add"], fields: [text("id", "Rule ID", required: true, positional: true), text("groups", "Groups (comma separated)"), text("users", "Users (comma separated)"), text("connectors", "Connectors (comma separated)"), text("agents", "Agent identities (comma separated)"), text("categories", "Categories (comma separated)"), choice("severity-at-least", "Minimum severity", ["", "LOW", "MEDIUM", "HIGH", "CRITICAL"]), text("allow", "Allowed aliases (comma separated)"), text("default", "Default alias"), .init(key: "deny", label: "Refuse matched requests", choices: ["false", "true"], initial: "false", hint: "A deny rule is enforced on managed devices only.", flag: true), text("message", "Refusal message (deny rules)"), text("at", "Position (1 is first)"), text("profile", "Guardrail profile", hint: "Profile overlays accept allow/default only.")]),
         .init(id: "rule-move", title: "Move rule", help: "Change the order in which routing rules are evaluated.", arguments: ["routing", "rules", "move"], fields: [text("id", "Rule ID", required: true, positional: true), text("to", "New position", required: true)]),
         .init(id: "rule-remove", title: "Remove rule", help: "Remove this rule or the named profile's routing overlay.", arguments: ["routing", "rules", "remove"], fields: [text("id", "Rule ID", required: true, positional: true), text("profile", "Guardrail profile")]),
         .init(id: "budget-add", title: "Add budget", help: "Budget windows use UTC (weeks start Monday). Usage recording must be enabled. Deny is enforced only on managed devices; 1.0.10 can undercount interrupted streams.", arguments: ["routing", "budgets", "add"], fields: [text("id", "Budget ID", required: true, positional: true), choice("scope", "Scope", ["user", "group", "connector"], initial: "user"), text("subject", "Subject", required: true, hint: "User, group, connector, or * for each user/connector."), choice("period", "Period", ["day", "week", "month"], initial: "month"), text("limit-usd", "Limit (USD)", required: true), text("on-exceed", "When exceeded", required: true, hint: "warn, deny, or downgrade:alias[,alias]")]),
@@ -156,7 +182,7 @@ enum Runtime1010Features {
 
     static let configuration = RuntimeFeatureAction(
         id: "runtime-config", title: "Advanced runtime settings", help: "Read the current value before editing. Save replaces only the selected setting through the runtime's validated writer. Use a JSON object for structured settings. Connector and profile scope apply to cascade settings only; blank means global. Managed settings remain read only. Skill hashing, manifest sharing and vault capture require runtime 1.0.11. Manifest sharing sends SKILL.md text; enable it only when intended.", arguments: [], fields: [
-            choice("setting", "Setting", ["guardrail.cascade", "guardrail.cascade.lanes.alignment", "guardrail.secret_flow", "routing.context", "routing.admin", "routing.classifier", "routing.categories", "routing.sensitive", "routing.systemone", "routing.remote", "routing.route_only", "routing.signals", "routing.decisions", "routing.on_classifier_error", "routing.min_confidence", "routing.allow_user_override", "observability.tokenomics", "observability.pricing", "decision_model.protocol", "connectors.openclaw", "claw.home_dir", "claw.config_file", "substrate", "ai_discovery.include_skill_content_hashes", "ai_discovery.include_skill_manifests", "openshell.vault.auto_capture"], initial: "guardrail.cascade.lanes.alignment"),
+            choice("setting", "Setting", ["guardrail.cascade", "guardrail.cascade.lanes.alignment", "guardrail.secret_flow", "routing.context", "routing.admin", "routing.classifier", "routing.categories", "routing.sensitive", "routing.systemone", "routing.remote", "routing.route_only", "routing.signals", "routing.decisions", "routing.on_classifier_error", "routing.min_confidence", "routing.allow_user_override", "observability.tokenomics", "observability.pricing", "decision_model.protocol", "connectors.openclaw", "claw.home_dir", "claw.config_file", "substrate", "ai_discovery.include_skill_content_hashes", "ai_discovery.include_skill_manifests", "sandbox.vault.auto_capture"], initial: "guardrail.cascade.lanes.alignment"),
             text("profile", "Cascade profile"), choice("connector", "Cascade connector", connectorChoices),
             text("value", "JSON value", required: true, hint: "Alignment: \"off\", \"shadow\", \"alert\", or \"block\". Decision protocol: \"system-one\" or \"gemini-decisions\". Read the selected setting first; secrets are masked and must not be saved back.")
         ], configuration: true)
@@ -186,6 +212,9 @@ enum Runtime1010Features {
         configuration,
     ]
 
+    /// substrate_state._NAME, optionally `atespace/name`.
+    static let substrateRefPattern = #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"#
+
     static let substrate: [RuntimeFeatureAction] = [
         .init(id: "substrate-list", title: "List agents", help: "Read the agents visible to your signed-in Substrate account.", arguments: ["substrate", "list"], mutation: false),
         .init(id: "substrate-doctor", title: "Check cluster", help: "Check launcher and cluster connectivity.", arguments: ["substrate", "doctor"], mutation: false),
@@ -195,6 +224,8 @@ enum Runtime1010Features {
         .init(id: "substrate-run", title: "Run Claude in Substrate", help: "Launch an agent in an existing Substrate cluster. This interactive session runs in Terminal.", arguments: ["substrate", "run", "claude"], terminal: true),
         .init(id: "substrate-connect", title: "Connect to agent", help: "Open the agent's interactive session in Terminal.", arguments: ["substrate", "connect"], fields: [text("name", "Agent name", required: true, positional: true)], terminal: true),
         .init(id: "substrate-pull", title: "Pull agent work", help: "Review and apply agent changes using the runtime's interactive terminal workflow.", arguments: ["substrate", "pull"], fields: [text("name", "Agent name", required: true, positional: true)], terminal: true),
+        // The TUI's d on an agent row (sandbox_panel._substrate_delete): the review step shows the exact command, so --yes answers the launcher's own question.
+        .init(id: "substrate-delete", title: "Delete agent", help: "This is a destructive action and cannot be undone. The agent, its snapshots and the checkpoints saved inside it are removed from the cluster. Changes you did not pull are lost: pull the agent's work first.", arguments: ["substrate", "delete", "--yes"], fields: [text("name", "Agent name", required: true, positional: true)]),
         configuration,
     ]
 
@@ -266,13 +297,83 @@ enum RuntimeFeatureJSON {
                 + (record["locked"] as? Bool == true ? " · locked" : "")
         }
         if kind == "Budget" {
-            return "\(render(record["scope"])): \(render(record["subject"])) · \(cost(record["spent_usd"])) used / \(cost(record["limit_usd"])) per \(render(record["period"])) · \(render(record["on_exceed"]))"
+            // routing_state._budget_text: the spend, else the share used (an
+            // account that may not see the amount still gets the percentage).
+            let used: String
+            if number(record["spent_usd"]) != nil {
+                used = cost(record["spent_usd"])
+            } else if let percent = number(record["percent_used"]) {
+                used = String(format: "%.0f%%", percent)
+            } else {
+                used = "unknown"
+            }
+            return "\(render(record["scope"])): \(render(record["subject"])) · \(used) used / \(cost(record["limit_usd"])) per \(render(record["period"])) · \(render(record["on_exceed"]))"
                 + (record["exceeded"] as? Bool == true ? " · exceeded" : "")
         }
+        // routing_state._rule_text: "k=v1,v2 … → deny" or "→ allow a,b default x".
         let match = record["match"] as? [String: Any] ?? [:]
-        return match.keys.sorted().map { "\($0): \(render(match[$0]))" }.joined(separator: " · ")
-            + " → \(render(record["action"] ?? record["allow"]))"
-            + (record["default"] == nil ? "" : " · default \(render(record["default"]))")
+        let selectors = match.keys.sorted().map { "\($0)=\(list(match[$0]))" }.joined(separator: " ")
+        let action: String
+        if record["action"] as? String == "deny" {
+            action = "deny"
+        } else {
+            let allow = list(record["allow"])
+            let fallback = (record["default"] as? String) ?? ""
+            action = [allow.isEmpty ? "" : "allow \(allow)", fallback.isEmpty ? "" : "default \(fallback)"]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        return "\(selectors.isEmpty ? "-" : selectors) → \(action)"
+    }
+
+    /// The Remove action for a routing row and the field it fills in
+    /// (routing_state._delete_action: `routing models|rules|budgets remove -- NAME`).
+    static func removal(for row: RuntimeFeatureRow) -> (action: RuntimeFeatureAction, values: [String: String])? {
+        let target: (id: String, key: String)
+        switch row.kind {
+        case "Model": target = ("model-remove", "name")
+        case "Rule": target = ("rule-remove", "id")
+        case "Budget": target = ("budget-remove", "id")
+        default: return nil
+        }
+        guard !row.name.isEmpty, row.name != "unknown",
+              let action = Runtime1010Features.routing.first(where: { $0.id == target.id }) else { return nil }
+        return (action, [target.key: row.name])
+    }
+
+    private static func list(_ value: Any?) -> String {
+        if let values = value as? [Any] { return values.map { render($0) }.joined(separator: ",") }
+        guard let value, !(value is NSNull) else { return "" }
+        return render(value)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return nil }
+        return number.doubleValue
+    }
+
+    /// The long-context tier of a price row (`long_context` of
+    /// observability.pricing, runtime 1.0.13): prices that apply above an
+    /// input-token threshold, in the CLI's wording
+    /// (cmd_routing.routing_pricing_show). Nil when the row has none.
+    static func longContextTier(_ price: [String: Any]) -> (title: String, rows: [(label: String, value: String)])? {
+        guard let tier = price["long_context"] as? [String: Any] else { return nil }
+        let threshold: String
+        if let tokens = tier["above_input_tokens"] as? NSNumber, CFGetTypeID(tokens) != CFBooleanGetTypeID(),
+           tokens.doubleValue == tokens.doubleValue.rounded(), abs(tokens.doubleValue) < 9e15 {
+            let formatter = NumberFormatter()
+            formatter.numberStyle = .decimal
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.groupingSeparator = ","
+            formatter.usesGroupingSeparator = true
+            threshold = formatter.string(from: NSNumber(value: tokens.int64Value)) ?? tokens.stringValue
+        } else {
+            threshold = render(tier["above_input_tokens"])
+        }
+        var rows = [("Input", cost(tier["input_per_mtok"])), ("Output", cost(tier["output_per_mtok"]))]
+        for (label, key) in [("Cache read", "cache_read_per_mtok"), ("Cache write", "cache_write_per_mtok"), ("Reasoning", "reasoning_per_mtok")] {
+            if let value = tier[key], !(value is NSNull) { rows.append((label, cost(value))) }
+        }
+        return ("Long context (> \(threshold) input tokens)", rows.map { (label: $0.0, value: $0.1) })
     }
     static func cost(_ value: Any?) -> String {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return "unknown" }

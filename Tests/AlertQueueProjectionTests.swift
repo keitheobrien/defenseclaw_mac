@@ -13,7 +13,52 @@ enum AlertQueueProjectionTests {
         await legacySchemaRemainsReadable()
         await reopensAfterSamePathReplacement()
         await dropsStaleHandleWhilePathIsMissing()
+        await walDatabaseStaysReadableWhileTheGatewayIsStopped()
         print("AlertQueueProjectionTests passed")
+    }
+
+    /// The gateway's audit.db is WAL-mode and loses its -wal/-shm sidecars
+    /// on a clean stop. macOS's libsqlite3 cannot read such a file through a
+    /// plain read-only handle; the store reads it as it stands, and picks up
+    /// what a writer that came and went (a CLI command) left behind.
+    private static func walDatabaseStaysReadableWhileTheGatewayIsStopped() async {
+        expect(!AuditStore.needsImmutableOpen(header: nil, walExists: false), "no header, no special open")
+        var rollback = Data(count: 20); rollback[18] = 1; rollback[19] = 1
+        var wal = Data(count: 20); wal[18] = 2; wal[19] = 2
+        expect(!AuditStore.needsImmutableOpen(header: rollback, walExists: false), "a rollback-journal database opens normally")
+        expect(AuditStore.needsImmutableOpen(header: wal, walExists: false), "WAL mode without a -wal file")
+        expect(!AuditStore.needsImmutableOpen(header: wal, walExists: true), "a live -wal means a writer: open normally")
+        expect(!AuditStore.needsImmutableOpen(header: Data(count: 10), walExists: false), "a short file")
+
+        let url = temporaryDatabaseURL("wal-stopped")
+        defer {
+            for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
+        }
+        // The runtime's SQLite removes the sidecars when its last connection
+        // closes. macOS's keeps a checkpointed -wal by default, so this test
+        // checkpoints and removes them itself to stand in for a gateway stop.
+        func stopWriter() {
+            execute(url, "PRAGMA wal_checkpoint(TRUNCATE);")
+            for suffix in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
+        }
+        execute(url, "PRAGMA journal_mode=WAL;")
+        createSingleAlertDatabase(url, id: "first")
+        stopWriter()
+        expect(!FileManager.default.fileExists(atPath: url.path + "-wal"), "no sidecars, as after a gateway stop")
+
+        let store = AuditStore(url: url)
+        let first = await store.alertQueueEvents(limit: 500)
+        expect(first.map(\.id) == ["first"], "a stopped gateway's WAL database is still read")
+        expect(!FileManager.default.fileExists(atPath: url.path + "-wal") && !FileManager.default.fileExists(atPath: url.path + "-shm"),
+               "reading creates no sidecars and never writes")
+
+        // A CLI command writes an audit row and exits: no sidecars before or after.
+        execute(url, "INSERT INTO audit_events (id, timestamp, action, target, actor, details, severity, run_id, structured_json, connector) VALUES ('second', '2026-07-22T12:10:00Z', 'scan-finding', '', '', '', 'HIGH', '', '', '');")
+        stopWriter()
+        // The size or the modification time moved; make sure of it on a coarse clock.
+        try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: url.path)
+        let second = await store.alertQueueEvents(limit: 500)
+        expect(Set(second.map(\.id)) == ["first", "second"], "the same store sees rows written after it first read")
     }
 
     private static func currentSchemaExcludesAcknowledgedAndNonFindingRows() async {

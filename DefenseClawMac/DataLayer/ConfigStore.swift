@@ -428,13 +428,15 @@ enum MiniYAML {
                 } else if inline.hasPrefix("{") || inline.hasPrefix("[") {
                     seq.append(inlineNode(inline))
                 } else if let colon = findColon(inline) {
-                    // "- key: value" — sequence of mappings; gather subsequent deeper keys
+                    // "- key: value" — sequence of mappings; gather subsequent deeper keys.
+                    // The item's own keys sit two columns in (the width of "- ").
+                    let itemIndent = indent + 2
                     var item: [String: YAMLNode] = [:]
                     let key = unquote(String(inline[..<colon]))
                     let value = String(inline[inline.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                     item[key] = value.isEmpty
-                        ? parseBlock(lines: lines, index: &index, indent: nextIndent(lines, index, greaterThan: indent))
-                        : inlineNode(value)
+                        ? parseNestedBlock(lines: lines, index: &index, parentIndent: itemIndent)
+                        : inlineNode(gatherContinuation(lines: lines, index: &index, parentIndent: itemIndent, value: value))
                     while index < lines.count, lines[index].indent > indent, !lines[index].content.hasPrefix("- ") {
                         let sub = lines[index]
                         if let c = findColon(sub.content) {
@@ -442,13 +444,13 @@ enum MiniYAML {
                             let v = String(sub.content[sub.content.index(after: c)...]).trimmingCharacters(in: .whitespaces)
                             index += 1
                             item[k] = v.isEmpty
-                                ? parseBlock(lines: lines, index: &index, indent: nextIndent(lines, index, greaterThan: sub.indent))
-                                : inlineNode(v)
+                                ? parseNestedBlock(lines: lines, index: &index, parentIndent: sub.indent)
+                                : inlineNode(gatherContinuation(lines: lines, index: &index, parentIndent: sub.indent, value: v))
                         } else { index += 1 }
                     }
                     seq.append(.mapping(item))
                 } else {
-                    seq.append(inlineNode(inline))
+                    seq.append(inlineNode(gatherContinuation(lines: lines, index: &index, parentIndent: indent, value: inline)))
                 }
             } else if let colon = findColon(content) {
                 if isSequence == true { break }
@@ -457,9 +459,9 @@ enum MiniYAML {
                 let value = String(content[content.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                 index += 1
                 if value.isEmpty {
-                    map[key] = parseBlock(lines: lines, index: &index, indent: nextIndent(lines, index, greaterThan: indent))
+                    map[key] = parseNestedBlock(lines: lines, index: &index, parentIndent: indent)
                 } else {
-                    map[key] = inlineNode(value)
+                    map[key] = inlineNode(gatherContinuation(lines: lines, index: &index, parentIndent: indent, value: value))
                 }
             } else {
                 index += 1 // unrecognized line — skip
@@ -467,6 +469,53 @@ enum MiniYAML {
         }
         if isSequence == true { return .sequence(seq) }
         return .mapping(map)
+    }
+
+    /// The block value of a key whose own line holds no scalar.
+    ///
+    /// PyYAML — the runtime's whole-document writer
+    /// (config_writer.render_document's `yaml.safe_dump` fallback, used for a
+    /// new file and for any change its comment-preserving patcher cannot
+    /// express) — writes a block sequence at the SAME indent as its key:
+    ///
+    ///     denied:
+    ///     - name: evil
+    ///
+    /// so a `- ` line at the parent's indent is that key's sequence, not a
+    /// sibling. Reading it as a sibling dropped the list AND every key after
+    /// it in the same mapping (asset_policy.<type>.denied/allowed,
+    /// registries.sources, sandbox harnesses and egress lists, …). The Go
+    /// writer and the patcher indent sequences, which the general path reads.
+    private static func parseNestedBlock(
+        lines: [(indent: Int, content: String)],
+        index: inout Int,
+        parentIndent: Int
+    ) -> YAMLNode {
+        if index < lines.count, lines[index].indent == parentIndent,
+           lines[index].content == "-" || lines[index].content.hasPrefix("- ") {
+            return parseBlock(lines: lines, index: &index, indent: parentIndent)
+        }
+        return parseBlock(lines: lines, index: &index, indent: nextIndent(lines, index, greaterThan: parentIndent))
+    }
+
+    /// PyYAML folds a plain scalar wider than 80 columns, and a multi-line
+    /// quoted scalar, across physical lines indented deeper than the key. A
+    /// key whose line holds a scalar cannot also own a nested block, so every
+    /// deeper line that follows continues the scalar; YAML folds each line
+    /// break to one space. (A blank line inside a quoted scalar, YAML's
+    /// paragraph break, folds to a space too: logicalLines drops empty lines.)
+    private static func gatherContinuation(
+        lines: [(indent: Int, content: String)],
+        index: inout Int,
+        parentIndent: Int,
+        value: String
+    ) -> String {
+        var joined = value
+        while index < lines.count, lines[index].indent > parentIndent {
+            joined += " " + lines[index].content
+            index += 1
+        }
+        return joined
     }
 
     /// DefenseClaw preserves compact flow style when it expands seed values
@@ -478,6 +527,10 @@ enum MiniYAML {
         let isQuoted = (syntax.hasPrefix("\"") && syntax.hasSuffix("\""))
             || (syntax.hasPrefix("'") && syntax.hasSuffix("'"))
         if !isQuoted {
+            // YAML null: PyYAML writes `null` for a None field (a tri-state
+            // left to inherit, say). The TUI's `_value` shows None as "", and
+            // YAMLNode.string reads "" as unset — never the text "null".
+            if ["null", "Null", "NULL", "~"].contains(syntax) { return .scalar("") }
             var parser = FlowParser(syntax)
             if let node = parser.parse() { return node }
         }
@@ -830,10 +883,73 @@ enum MiniYAML {
             t.append(character)
         }
         t = t.trimmingCharacters(in: .whitespaces)
-        if t.count >= 2, (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
-            t = String(t.dropFirst().dropLast())
+        if t.count >= 2, t.hasPrefix("\""), t.hasSuffix("\"") {
+            // PyYAML (safe_dump, allow_unicode off) writes every non-ASCII
+            // and control character of a double-quoted scalar as an escape:
+            // "caf\xE9 —" must read back as the characters.
+            return decodeDoubleQuotedEscapes(String(t.dropFirst().dropLast()))
+        }
+        if t.count >= 2, t.hasPrefix("'"), t.hasSuffix("'") {
+            return String(t.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
         }
         return t
+    }
+
+    /// YAML double-quoted escape sequences (the set FlowParser decodes).
+    private static func decodeDoubleQuotedEscapes(_ raw: String) -> String {
+        let characters = Array(raw)
+        var out = ""
+        var index = 0
+        func hex(_ count: Int) -> String? {
+            guard index + count <= characters.count else { return nil }
+            let digits = String(characters[index..<(index + count)])
+            guard digits.allSatisfy(\.isHexDigit), let value = UInt32(digits, radix: 16),
+                  let scalar = UnicodeScalar(value) else { return nil }
+            index += count
+            return String(scalar)
+        }
+        while index < characters.count {
+            let character = characters[index]
+            index += 1
+            guard character == "\\", index < characters.count else {
+                out.append(character)
+                continue
+            }
+            let escape = characters[index]
+            index += 1
+            let decoded: String?
+            switch escape {
+            case "0": decoded = "\0"
+            case "a": decoded = "\u{0007}"
+            case "b": decoded = "\u{0008}"
+            case "t": decoded = "\t"
+            case "n": decoded = "\n"
+            case "v": decoded = "\u{000B}"
+            case "f": decoded = "\u{000C}"
+            case "r": decoded = "\r"
+            case "e": decoded = "\u{001B}"
+            case " ": decoded = " "
+            case "\"": decoded = "\""
+            case "/": decoded = "/"
+            case "\\": decoded = "\\"
+            case "N": decoded = "\u{0085}"
+            case "_": decoded = "\u{00A0}"
+            case "L": decoded = "\u{2028}"
+            case "P": decoded = "\u{2029}"
+            case "x": decoded = hex(2)
+            case "u": decoded = hex(4)
+            case "U": decoded = hex(8)
+            default: decoded = nil
+            }
+            if let decoded {
+                out += decoded
+            } else {
+                // An escape YAML does not define: keep the text as written.
+                out.append("\\")
+                out.append(escape)
+            }
+        }
+        return out
     }
 }
 

@@ -266,8 +266,14 @@ actor EventStreamReader {
         observedFindingCounts = [:]
         retainedBufferBytes = logBuffers.values.flatMap { $0 }.reduce(0) { $0 + retainedBytes(of: $1) }
         for row in rows.reversed() {
-            let payload = Self.safeProjectionJSON(row.payloadJSON)
             let projection = Self.safeProjectionJSON(row.projectionJSON)
+            var payload = Self.safeProjectionJSON(row.payloadJSON)
+            if payload.isEmpty, row.eventName.hasPrefix("legacy.audit.") {
+                // A legacy.audit.* compatibility row keeps no payload_json
+                // since runtime 1.0.10: its body is the canonical record body
+                // (v8_event_history._decode_v8_event_history_rows).
+                payload = (projection["body"] as? [String: Any]) ?? [:]
+            }
             func value(_ keys: String...) -> String {
                 for key in keys {
                     if let text = payload[key] as? String, !text.isEmpty { return text }
@@ -275,6 +281,10 @@ actor EventStreamReader {
                 }
                 return ""
             }
+            // gateway_log_views._v8_event_type: a health or diagnostic row
+            // is an error at CRITICAL, HIGH or ERROR — ERROR is the level a
+            // failed check is written at, not INFO.
+            let statedSeverity = row.rawSeverity.isEmpty ? row.severity.rawValue : row.rawSeverity
             let type: String
             if row.eventName.hasPrefix("guardrail.judge.") { type = "judge" }
             else {
@@ -284,7 +294,7 @@ actor EventStreamReader {
                 case "asset.scan": type = "scan"
                 case "compliance.activity": type = "activity"
                 case "platform.health", "diagnostic", "telemetry.ingest":
-                    type = row.severity >= .high ? "error" : "diagnostic"
+                    type = ["CRITICAL", "HIGH", "ERROR"].contains(statedSeverity) ? "error" : "diagnostic"
                 default: type = "lifecycle"
                 }
             }
@@ -303,16 +313,21 @@ actor EventStreamReader {
             ]
             let rawJSON = (try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let fields = Self.canonicalDetailFields(
+                row, payload: payload, projection: projection, type: type, reason: reason
+            )
             for stream in [LogStream.otel, .verdicts] {
                 if stream == .verdicts, !["verdict", "judge", "scan", "scan_finding", "error"].contains(type) { continue }
                 var log = LogRow(
                     id: "v8:\(row.id)", timestamp: row.timestamp ?? .distantPast, stream: stream,
                     severity: row.severity, action: Self.safeText(action), eventType: type,
-                    message: message, rawJSON: rawJSON, connector: Self.safeText(row.connector)
+                    message: message, rawJSON: rawJSON, connector: Self.safeText(row.connector),
+                    rawSeverity: statedSeverity, fields: fields
                 )
                 if retainedBytes(of: log) > recordByteLimit {
                     log.rawJSON = #"{"payload_omitted":true}"#
                     log.message = String(message.prefix(4096)) + " [payload omitted: size limit]"
+                    log.fields = []
                 }
                 if retainedBytes(of: log) <= recordByteLimit {
                     delta.logRows.append(log)
@@ -321,18 +336,13 @@ actor EventStreamReader {
                 }
             }
             if ["compliance.activity", "enforcement.action"].contains(row.bucket) {
-                let actor = value("defenseclaw.operator.id", "enduser.id")
-                let target = value("defenseclaw.config.path", "defenseclaw.policy.id",
-                                   "defenseclaw.approval.id", "defenseclaw.enforcement.id",
-                                   "defenseclaw.finding.target_ref")
-                let mutation = ActivityMutation(
-                    id: "v8:\(row.id)", timestamp: row.timestamp ?? .distantPast,
-                    actor: Self.safeText(actor.isEmpty ? row.actor : actor),
-                    action: Self.safeText(row.action.isEmpty ? row.eventName : row.action),
-                    targetType: Self.safeText(row.bucket), targetID: target.isEmpty ? Self.safeText(row.eventName) : target,
-                    reason: message, versionFrom: value("defenseclaw.config.generation.previous", "defenseclaw.policy.version.previous"),
-                    versionTo: value("defenseclaw.config.generation", "defenseclaw.policy.version"),
-                    beforeJSON: "", afterJSON: "", connector: Self.safeText(row.connector)
+                // The Activity panel reads its own, deeper mutation query
+                // (AuditStore.mutationHistory); these are the same rows as
+                // far as the mixed window reaches, projected the same way.
+                let mutation = ActivityMutation.canonical(
+                    id: row.id, timestamp: row.timestamp, bucket: row.bucket, eventName: row.eventName,
+                    action: row.action, actor: row.actor, source: row.source, details: row.details,
+                    connector: row.connector, payload: payload
                 )
                 if retainedBytes(of: mutation) <= recordByteLimit { delta.activity.append(mutation) }
             }
@@ -352,6 +362,73 @@ actor EventStreamReader {
                 if retainedBytes(of: event) <= recordByteLimit { delta.egress.append(event) }
             }
         }
+    }
+
+    /// tui/services/gateway_log_views.py::detail_pairs — the labelled rows of
+    /// one canonical event for the Logs inspector: what stage of which call,
+    /// the ids that correlate it with Audit and Alerts, and the outcome
+    /// fields its type carries. `payload` and `projection` are the cleaned
+    /// record body and projected record.
+    private static func canonicalDetailFields(
+        _ row: CanonicalEvent, payload: [String: Any], projection: [String: Any], type: String, reason: String
+    ) -> [InventoryField] {
+        func text(_ keys: String...) -> String { safeText(CanonicalPayload.text(payload, keys)) }
+        var fields: [InventoryField] = []
+        var labels = Set<String>()
+        func add(_ label: String, _ value: String) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, labels.insert(label).inserted else { return }
+            fields.append(InventoryField(label: label, value: String(trimmed.prefix(1024))))
+        }
+        add("Stage", safeText(row.eventName.split(separator: ".").last.map(String.init) ?? ""))
+        add("Direction", text("gen_ai.operation.name", "defenseclaw.hook.event"))
+        add("Model", text("gen_ai.request.model", "gen_ai.response.model"))
+        add("Provider", safeText(row.source))
+        add("Request ID", safeText(row.requestID))
+        add("Run ID", safeText(row.runID))
+        add("Trace ID", safeText(row.traceID))
+        let correlation = projection["correlation"] as? [String: Any] ?? [:]
+        add("Span ID", safeText(CanonicalPayload.text(correlation, "span_id")))
+        add("Session ID", safeText(row.sessionID))
+        if let categories = payload["defenseclaw.guardrail.rule_ids"] as? [Any] {
+            add("Categories", safeText(categories.prefix(32).map { String(describing: $0) }.joined(separator: ", ")))
+        }
+        if let latency = Int(text("defenseclaw.guardrail.latency_ms")), latency > 0 { add("Latency (ms)", String(latency)) }
+        add("Judge kind", text("defenseclaw.judge.kind"))
+        add("Reason", safeText(reason))
+        if let bytes = Int(text("defenseclaw.judge.input_bytes")), bytes > 0 { add("Judge input bytes", String(bytes)) }
+        add("Judge parse error", text("defenseclaw.judge.parse_error"))
+        switch type {
+        case "scan", "scan_finding":
+            add("Scanner", text("defenseclaw.scan.scanner"))
+            add("Scan target", text("defenseclaw.scan.target_ref", "defenseclaw.finding.target_ref"))
+            add("Scan ID", text("defenseclaw.scan.id"))
+            add("Rule", text("defenseclaw.finding.rule_id"))
+            if let line = Int(text("defenseclaw.finding.line_number")), line > 0 { add("Line", String(line)) }
+        case "error", "diagnostic":
+            add("Error code", text("defenseclaw.error.code", "defenseclaw.telemetry.rejection_reason"))
+        case "activity":
+            add("Actor", safeText(row.actor))
+            add("Target", text("defenseclaw.config.path", "defenseclaw.finding.target_ref", "defenseclaw.enforcement.target_ref"))
+        default:
+            break
+        }
+        add("Target", safeText(row.target))
+        add("Subsystem", safeText(row.bucket))
+        add("Transition", safeText(row.eventName))
+        add("Redaction", safeText(row.redactionProfile))
+        // The remaining scalar body fields, by leaf name, as the TUI's
+        // "Detail: …" rows; bounded so one wide record cannot fill the pane.
+        var extra = 0
+        for key in payload.keys.sorted() where extra < 12 {
+            guard let value = payload[key], value is String || value is NSNumber else { continue }
+            let leaf = key.split(separator: ".").last.map(String.init) ?? key
+            let label = "Detail: \(leaf)"
+            let before = fields.count
+            add(label, safeText(CanonicalPayload.text(payload, key)))
+            if fields.count > before { extra += 1 }
+        }
+        return fields
     }
 
     /// Runtime projections are already redacted. Defense in depth for older
@@ -560,7 +637,8 @@ actor EventStreamReader {
     }
 
     private func retainedBytes(of row: LogRow) -> Int {
-        textBytes([row.id, row.action, row.eventType, row.message, row.rawJSON, row.connector])
+        textBytes([row.id, row.action, row.eventType, row.message, row.rawJSON, row.connector, row.rawSeverity]
+            + row.fields.flatMap { [$0.label, $0.value] })
     }
 
     private func retainedBytes(of event: ScanFindingEvent) -> Int {
@@ -575,7 +653,7 @@ actor EventStreamReader {
             mutation.id, mutation.actor, mutation.action, mutation.targetType,
             mutation.targetID, mutation.reason, mutation.versionFrom, mutation.versionTo,
             mutation.beforeJSON, mutation.afterJSON, mutation.connector,
-        ])
+        ] + mutation.changes)
     }
 
     private func retainedBytes(of event: EgressEvent) -> Int {

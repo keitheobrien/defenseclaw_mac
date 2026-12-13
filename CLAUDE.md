@@ -35,6 +35,19 @@ Tests — there is **no XCTest target**. Unit tests are standalone `swiftc` exec
 
 That script compiles `DefenseClawMac/DataLayer/ConnectorOnboarding.swift` + `Tests/ConnectorOnboardingTests.swift` into one binary and runs it. Tests are a `@main` struct calling test functions with a custom `expect()` assertion. Follow this pattern (new script + test file) to test other pure-logic DataLayer modules.
 
+Many scripts check a Swift port against the runtime itself. Set both variables
+when verifying against a runtime release; a script that finds no runtime skips
+that comparison and says so:
+
+```bash
+export DEFENSECLAW_RUNTIME_PYTHON=$HOME/.defenseclaw/.venv/bin/python   # installed runtime (read-only imports)
+export DEFENSECLAW_UPSTREAM_ROOT=/path/to/defenseclaw-checkout-at-the-tag
+for t in script/test_*.sh; do "$t" >/dev/null 2>&1 || echo "FAIL $t"; done
+```
+
+Each script lists its Swift sources explicitly, so a file that gains a
+dependency on another file must be added to every script that compiles it.
+
 Release artifacts (requires the Developer ID Application cert, `gh`, `cosign`,
 and a notarytool keychain profile — default name `notarytool`, override with
 `NOTARY_PROFILE=`; makes three notarization submissions per run):
@@ -64,13 +77,16 @@ Backend surfaces the app consumes: Go gateway REST API (`http://127.0.0.1:<gatew
 - `App/DefenseClawApp.swift` — menu-bar-first lifecycle: `MenuBarExtra` is the persistent anchor; closing the main window never terminates the process (only Quit/⌘Q); Dock-icon visibility is a runtime setting via `NSApp.setActivationPolicy`.
 - `DataLayer/` — one module per backend surface:
   - `GatewayClient` (actor) — localhost REST, mirrors the Python TUI's `OrchestratorClient`; Bearer token attached from config.
-  - `ConfigStore` — reads `config.yaml`/`.env` (never writes — config writes go through the runtime's own writer: the venv python `apply_config_field` + `cfg.save()` script in `SetupView`, or the CLI; the gateway's config-patch endpoint is dead legacy RPC, don't use it). Token resolution replicates the Python CLI ladder (`GatewayTokenLadder`): `gateway.token_env` → `DEFENSECLAW_GATEWAY_TOKEN` → `OPENCLAW_GATEWAY_TOKEN` → literal `gateway.token`, and every rung skips SecretRef text (`{'source': …}`, which runtime 1.0.5/1.0.6 wrote to `.env`; 1.0.7 ignores it); files are watched so rotated tokens apply without relaunch.
+  - `ConfigStore` — reads `config.yaml`/`.env` (never writes — config writes go through the runtime's own writer: the venv python `apply_config_field` + `cfg.save()` script in `SetupView`, or the CLI; the gateway's config-patch endpoint is dead legacy RPC, don't use it). Token resolution replicates the Python CLI ladder (`GatewayTokenLadder`): `gateway.token_env` → `DEFENSECLAW_GATEWAY_TOKEN` → `OPENCLAW_GATEWAY_TOKEN` → literal `gateway.token`, and every rung skips SecretRef text (`{'source': …}`, which runtime 1.0.5/1.0.6 wrote to `.env`; 1.0.7 ignores it); files are watched so rotated tokens apply without relaunch. The built-in parser reads what the runtime's writers emit, including PyYAML's indentless block sequences (`key:` followed by `- item` at the same indent), folded scalars and `null`.
+  - `SandboxConfigKeys` / `SandboxConfigDocument` — port of the runtime's `sandbox_keys.py`. Runtime 1.0.12+ names every sandbox setting `sandbox.*` (config_version 10); a config_version 9 file on disk still spells them `openshell.*`, and the runtime refuses the wrong shape for a file's version. Read these settings with `YAMLNode.sandboxValue(_:)` (never a literal `openshell.` path), show the file's own spelling with `displayKey(configVersion:_:)`, and build `config set` / `apply_config_field` keys with `runtimeKey(_:runtimeVersion:)`.
   - `CLIRunner` — the **only** process-execution path: `Process` with `executableURL` + argv arrays, never a shell string; locates `defenseclaw` via PATH candidates with a Settings override; output streams into `CommandActivityStore`.
   - `EventStreamReader` — tails `gateway.jsonl` and the plain-text logs.
+  - `AuditStore` (actor) — the only reader of `audit.db`, always read-only. The gateway keeps the file in WAL mode and removes the `-wal`/`-shm` sidecars on a clean stop; macOS's libsqlite3 cannot create them for a read-only connection, so a WAL file without a `-wal` is opened with `immutable=1` (`needsImmutableOpen`) and reopened when it changes. Never fix a read failure by opening it read-write.
   - `RuntimeInstaller` — lays the DMG's bundled runtime payload into `~/.defenseclaw` / `~/.local/bin` natively; no remote script is ever executed. The payload's `overrides.txt` (upstream pyproject's `[tool.uv] override-dependencies`, extracted at DMG build time) is mandatory for the wheel install: without `--overrides`, dependency resolution honors the scanner's `textual<8` cap and the runtime TUI crashes. The venv is built in a staging path and swapped only after the wheel install succeeds, so a failed repair never destroys a working runtime.
   - `ConnectorOnboarding` — pure first-run registration planning (the unit-tested module).
 - `Features/` — one view file per sidebar panel (Overview plus Monitor / Protect / Discover / System groups; the order lives in `PanelID.sidebarGroups` and drives both the sidebar and the Go menu). `SetupDefinitions.swift` declaratively defines the 22 setup wizards — each ends in a review step showing the exact `defenseclaw …` command before it runs. `ConfigEditorDefinitions.swift` backs the typed config editor whose section catalog is generated from the installed runtime (`build_setup_sections`) with a built-in offline fallback.
-- `DesignSystem/` — `CiscoTheme` + shared components.
+- The command palette also takes a typed `defenseclaw …` line (the TUI's `:`). `DataLayer/CommandLineModel` ports the TUI's parser, risk model and argv masking: shell operators are refused, the first word must be a root command the installed CLI lists, gateway commands must be registry-backed, secret flags the CLI reads from the environment leave argv, and anything `CommandLineModel.readsOnly` cannot prove read-only is confirmed and recorded as a mutation (stricter than the TUI's risk model, which calls `config set` read-only).
+- `DesignSystem/` — `CiscoTheme` + shared components. `AppState.toast` is the in-window result line for menu actions: macOS shows no notification banner for the frontmost app.
 
 ## Conventions and invariants
 

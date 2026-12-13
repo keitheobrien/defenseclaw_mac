@@ -30,6 +30,11 @@ struct PoliciesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            // policy_state.PoliciesPanelModel.header: the active policy, the
+            // global pack and how much of the catalog is in use.
+            if let header = snapshot?.header, !header.isEmpty {
+                Text(header).font(.callout.weight(.medium)).textSelection(.enabled)
+            }
             HStack {
                 Picker("View", selection: $viewID) {
                     ForEach(Array(zip(PolicyCatalogView.identifiers, PolicyCatalogView.titles)), id: \.0) { id, title in
@@ -45,10 +50,13 @@ struct PoliciesView: View {
                 if loading { ProgressView().controlSize(.small) }
                 Button("Refresh") { Task { await load() } }.disabled(loading || running)
             }
-            Text(viewID == "policies"
+            // The view's own status line (PoliciesPanelModel.headline), e.g.
+            // which sandbox pack new sandboxes use; the fixed text is the
+            // fallback while the catalog loads.
+            Text(catalog?.headline?.nonEmpty ?? (viewID == "policies"
                  ? "The active policy uses global guardrail levels; inactive policy changes take effect on activation."
-                 : "Levels apply to tool calls, prompts, completions and LLM traffic, including inherited values.")
-                .font(.caption).foregroundStyle(.secondary)
+                 : "Levels apply to tool calls, prompts, completions and LLM traffic, including inherited values."))
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if let message = error ?? catalog?.error, !message.isEmpty {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(Cisco.orange).textSelection(.enabled)
@@ -137,6 +145,12 @@ struct PoliciesView: View {
                             }
                             .fixedSize()
                         }
+                        // The rule-pack picker's "Custom folder…": a pack
+                        // outside the discovered list, validated like the rest.
+                        if let template = row.actions.first(where: { $0.customFolder == true }) {
+                            Button("Custom Rule Pack Folder…") { chooseCustomFolder(template) }
+                                .disabled(!appState.installationMutationsAllowed)
+                        }
                     }
                     .disabled(running || loading || !current)
                 }
@@ -160,7 +174,25 @@ struct PoliciesView: View {
 
     private func actionGroups(_ row: PolicyCatalogRow) -> [String] {
         var seen = Set<String>()
-        return row.actions.map(\.group).filter { seen.insert($0).inserted }
+        // A group is listed for the actions that can run; the custom-folder
+        // template has its own button.
+        return row.actions.filter(\.allowed).map(\.group).filter { seen.insert($0).inserted }
+    }
+
+    /// Pick the folder that holds a rule pack, then review the same
+    /// `guardrail use-pack` command the listed packs use. Nothing runs until
+    /// the review sheet is confirmed, and the folder is validated first.
+    private func chooseCustomFolder(_ template: PolicyCatalogAction) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the folder that holds the rule pack's rules."
+        guard panel.runModal() == .OK, let folder = panel.url?.path,
+              let action = template.resolvingCustomFolder(folder) else { return }
+        acknowledgeWeaker = false
+        pending = action
     }
 
     private func load() async {
@@ -174,8 +206,19 @@ struct PoliciesView: View {
             selection = nil
             pending = nil
         }
+        // The Chains view's Secret flow summary needs the gateway's live
+        // view (policy_panel._load_secret_flow); a gateway that cannot be
+        // read is reported as such, with the configured settings still shown.
+        var secretFlowJSON: String?
+        var secretFlowError: String?
         do {
-            let fresh = try await PolicyCatalog.load(using: appState.cli)
+            secretFlowJSON = try await appState.gateway.secretFlowJSON()
+        } catch {
+            secretFlowError = appState.gatewayReachable ? "the gateway did not answer the secret-flow view" : "gateway not reachable"
+        }
+        do {
+            let fresh = try await PolicyCatalog.load(
+                using: appState.cli, secretFlowJSON: secretFlowJSON, secretFlowError: secretFlowError)
             guard generation == appState.installationGeneration,
                   signature == appState.installationContext.diskSignature else { return }
             snapshot = fresh

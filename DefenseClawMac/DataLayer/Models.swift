@@ -51,6 +51,16 @@ enum Severity: String, CaseIterable, Codable, Comparable, Identifiable {
         if upper == "WARNING" { return .medium }
         return Severity(rawValue: upper) ?? .info
     }
+
+    /// The 1.0.x display bucket (tui/panels/alerts.py::_severity_bucket,
+    /// tui/services/gateway_log_views.py::_v8_event_type): WARNING folds into
+    /// MEDIUM and ERROR is HIGH, so a failed health check never reads INFO.
+    /// `parse` keeps the pre-1.x rule for the legacy alert queue, where an
+    /// ERROR row was never alert-counted.
+    static func parseBucket(_ raw: String?) -> Severity {
+        let upper = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return upper == "ERROR" ? .high : parse(upper)
+    }
 }
 
 /// Runtime state buckets matching the TUI's STATE_STYLES groups.
@@ -95,6 +105,9 @@ struct HealthSnapshot: Sendable {
     /// the gateway publishes no known state.
     var retentionState: String = ""
     var retentionFailure: String = ""
+    /// Enabled export destinations the gateway reports failing or degraded
+    /// (overview_state.py::failing_export_destinations).
+    var failingExportDestinations: [String] = []
     /// The singular primary "connector" object from /health — drives the
     /// connector-drift and zero-requests notices (distinct from connectors[]).
     var primaryConnector: PrimaryConnectorHealth?
@@ -107,6 +120,19 @@ struct HealthSnapshot: Sendable {
         var toolBlocks: Int = 0
         var subprocessBlocks: Int = 0
         var since: Date?
+        var toolInspections: Int = 0
+        /// connectors[claudecode].surfaces.cowork.requests (0 when absent).
+        var coworkRequests: Int = 0
+        /// /health last_activity_at (gateways that publish it).
+        var lastActivityAt: Date?
+
+        /// overview_state.py::_connector_saw_traffic — any guarded traffic
+        /// since the gateway started. OpenClaw's exec checks count as tool
+        /// inspections, not requests, and a Cowork hook call is a Claude
+        /// Code hook call.
+        var sawTraffic: Bool {
+            requests > 0 || toolInspections > 0 || toolBlocks > 0 || subprocessBlocks > 0 || coworkRequests > 0
+        }
     }
 
     struct Subsystem: Identifiable, Sendable {
@@ -176,7 +202,24 @@ struct ConnectorHealth: Identifiable, Sendable {
     /// Gateway-session start for this connector (/health connectors[].since) —
     /// drives the TUI's live-window test and session-scoped counts.
     var since: Date?
+    /// Raw restart-scoped /health counters. `calls` and `blocks` are replaced
+    /// by the persisted audit totals when those exist, so the traffic test
+    /// and the Agent detail read these.
+    var requests: Int = 0
+    var toolBlocks: Int = 0
+    var subprocessBlocks: Int = 0
+    /// /health connectors[].last_activity_at (gateways that publish it).
+    var liveLastActivity: Date?
+    /// connectors[claudecode].surfaces.cowork — Claude Cowork runs Claude
+    /// Code's hooks, so its events are counted under the claudecode connector.
+    var coworkRequests: Int = 0
+    var coworkLastActivity: Date?
     var id: String { name }
+
+    /// overview_state.py::_connector_saw_traffic.
+    var sawTraffic: Bool {
+        requests > 0 || inspections > 0 || toolBlocks > 0 || subprocessBlocks > 0 || coworkRequests > 0
+    }
 }
 
 /// A locally detected DefenseClaw-capable agent that is not registered in the
@@ -195,6 +238,27 @@ struct OverviewEnforcementMetrics: Sendable, Equatable {
     var blocks: Int = 0
     var findings: Int = 0
     var updatedAt: Date = .distantPast
+    /// The hook decisions behind `hookCalls`, as the TUI's Hook Calls tile
+    /// words them ("allowed N · warned N · blocked N"); `blocks` is the
+    /// blocked count.
+    var allowed: Int = 0
+    var warned: Int = 0
+    /// True when the counters are the persisted all-time totals
+    /// (db.py::connector_hook_event_stats); false for the newest-rows window
+    /// older audit schemas fall back to.
+    var allTime = false
+
+    /// The Hook Calls tile caption (tui/app.py::_overview_metric_data).
+    var hookCallsCaption: String {
+        guard allTime else { return "Latest 500 audit events" }
+        guard hookCalls > 0 else { return "no calls yet" }
+        return "allowed \(allowed) · warned \(warned) · blocked \(blocks)"
+    }
+
+    var blocksCaption: String {
+        guard allTime else { return "Latest 500 decisions" }
+        return blocks > 0 ? "\(blocks) recorded" : "no blocks yet"
+    }
 }
 
 /// One "What needs attention" line (TUI OverviewNotice): level info|warn|error.
@@ -265,9 +329,18 @@ struct CatalogScanState: Sendable {
     var maxSeverity: String = ""
     var totalFindings: Int = 0
     var target: String = ""
+    /// `scan.severity_counts` (catalog_state.CatalogScanSummary) and, for
+    /// plugins, `scan.scanned_at` (PluginScanSummary); the row detail shows them.
+    var severityCounts: [String: Int] = [:]
+    var scannedAt: String = ""
 
     var summary: String {
-        guard totalFindings > 0 else { return clean ? "Clean" : "Not scanned" }
+        guard totalFindings > 0 else {
+            if clean { return "Clean" }
+            // `mcp list --json` carries the latest scan's severity without a
+            // finding count (cmd_mcp._mcp_list_json_items).
+            return maxSeverity.isEmpty ? "Not scanned" : maxSeverity.uppercased()
+        }
         let severity = maxSeverity.isEmpty ? "finding" : maxSeverity.uppercased()
         return "\(totalFindings) \(severity) finding\(totalFindings == 1 ? "" : "s")"
     }
@@ -286,6 +359,15 @@ struct SkillItem: Identifiable, Sendable {
     var status: String = "inactive"
     var verdict: String = "-"
     var scan: CatalogScanState?
+    /// `actions.install` / `.file` / `.runtime` of `skill list --json`. The
+    /// menu needs install on its own: a watcher block reads "disabled"
+    /// (catalog_state.skill_actions).
+    var installAction: String = ""
+    var fileAction: String = ""
+    var runtimeAction: String = ""
+    /// An unscoped block, quarantine or disable (`global_decision`): Unblock
+    /// runs without `--connector` (catalog_state.skill_action_intent).
+    var globalDecision: Bool = false
     var id: String { key }
 }
 
@@ -302,6 +384,16 @@ struct MCPItem: Identifiable, Sendable {
     var status: String = "active"
     var verdict: String = "-"
     var scan: CatalogScanState?
+    /// Why the agent skips this entry and how to repair it
+    /// (`not_loaded_repair`, else `not_loaded`; catalog_state.mcp_list_to_row).
+    var notLoaded: String = ""
+    /// `last_scan_error` / `last_good_severity`: the newest scan failed, so an
+    /// older result is only the last good one (cmd_mcp._mcp_list_severity).
+    var lastScanError: String = ""
+    var lastGoodSeverity: String = ""
+    var installAction: String = ""
+    var fileAction: String = ""
+    var runtimeAction: String = ""
     var id: String { connector.isEmpty ? name : "\(connector)/\(name)" }
 }
 
@@ -318,6 +410,8 @@ struct PluginItem: Identifiable, Sendable {
     var status: String = ""
     var verdict: String = "-"
     var scan: CatalogScanState?
+    /// `description` of `plugin list --json` (catalog_state.PluginRow).
+    var pluginDescription: String = ""
     var id: String { connector.isEmpty ? (commandID.nonEmpty ?? name) : "\(connector)/\(commandID.nonEmpty ?? name)" }
 }
 
@@ -360,6 +454,23 @@ struct AuditEvent: Identifiable, Sendable, Hashable {
     var severity: Severity
     var runID: String
     var runtimeFacts: [InventoryField] = []
+    /// Correlation columns of the audit row (empty on older schemas).
+    var traceID: String = ""
+    var requestID: String = ""
+    var sessionID: String = ""
+    /// audit_events.enforced: true only for a decision the gateway enforced.
+    var enforced: Bool = false
+    /// The target as the audit row stores it, when `target` is a display
+    /// spelling (a Cowork or Copilot hook point). History lookups use this.
+    var storedTarget: String = ""
+    /// The semantic event id of a hook row's projected record: a decision's
+    /// connector-hook and hook_decision rows share it.
+    var semanticEventID: String = ""
+
+    /// The value of a labelled runtime fact, or "".
+    func fact(_ label: String) -> String {
+        runtimeFacts.first { $0.label == label }?.value ?? ""
+    }
 
     var isBlockClass: Bool {
         let a = action.lowercased()
@@ -516,6 +627,148 @@ enum AlertRow: Identifiable, Hashable {
         case .egress: ""
         }
     }
+
+    /// The runtime's alert ID — the value `defenseclaw alerts acknowledge
+    /// --id` takes. nil for the synthetic scan and egress rows of pre-1.x
+    /// runtimes, which have no protected audit disposition.
+    var alertID: String? {
+        if case .audit(let event) = self { return event.id }
+        return nil
+    }
+
+    /// The Details cell (tui/panels/alerts.py::_alert_details_label): a
+    /// finding shows its rule and decision, a hook row its decision, elevated
+    /// severity and elapsed time; anything else the humanized detail string.
+    var displayDetails: String {
+        guard case .audit(let event) = self else { return details }
+        let rule = event.fact("Rule")
+        if !rule.isEmpty {
+            return [rule, event.fact("Decision")].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        if event.action == "connector-hook" {
+            let tokens = AlertRow.detailTokens(event.details)
+            var parts: [String] = []
+            if let decision = (tokens["action"] ?? tokens["decision"]), !decision.isEmpty { parts.append(decision) }
+            if let severity = tokens["severity"], !severity.isEmpty, severity.uppercased() != "NONE" {
+                parts.append(severity.uppercased())
+            }
+            if let elapsed = (tokens["elapsed"] ?? tokens["duration_ms"]), !elapsed.isEmpty { parts.append(elapsed) }
+            if !parts.isEmpty { return parts.joined(separator: " · ") }
+        }
+        let description = event.fact("Description")
+        if !description.isEmpty, event.details.isEmpty || event.details == "finding.observed" {
+            return description
+        }
+        let humanized = AlertRow.humanizeDetails(event.details)
+        return humanized.isEmpty ? event.details : humanized
+    }
+
+    /// What Alerts search matches (tui/panels/alerts.py::
+    /// _row_matches_context_filters and _matches_shown_text): severity,
+    /// action, target, raw details, the labelled facts and the Details cell.
+    var searchText: String {
+        var parts = [kind, severity.rawValue, action, target, details, displayDetails, connectorName]
+        if case .audit(let event) = self { parts.append(contentsOf: event.runtimeFacts.map(\.value)) }
+        return parts.joined(separator: " ").lowercased()
+    }
+
+    /// tui/panels/alerts.py::_is_low_signal_alert, inverted: CRITICAL, HIGH
+    /// and ERROR are always actionable; a lower severity only when the row
+    /// says something was blocked, denied or failed.
+    var isActionable: Bool {
+        if severity >= .high { return true }
+        let haystack = "\(action) \(target) \(details)".lowercased()
+        return AlertRow.actionableTokens.contains { haystack.contains($0) }
+    }
+
+    static let actionableTokens = [
+        "block", "blocked", "deny", "denied", "reject", "rejected", "quarantine",
+        "fail", "failed", "failure", "error", "fatal", "panic",
+    ]
+
+    /// audit.py::split_connector_token — pull a `connector:<name>` token out
+    /// of a lowercased query; the rest stays one free-text needle.
+    static func splitConnectorToken(_ query: String) -> (connector: String, remaining: String) {
+        var connector = ""
+        var rest: [Substring] = []
+        for token in query.lowercased().split(whereSeparator: \.isWhitespace) {
+            if token.hasPrefix("connector:") {
+                connector = String(token.dropFirst("connector:".count))
+            } else {
+                rest.append(token)
+            }
+        }
+        return (connector, rest.joined(separator: " "))
+    }
+
+    /// Whether the row matches an Alerts search query, with the same
+    /// `connector:<name>` token the Audit and Logs panels accept.
+    func matchesSearch(_ query: String) -> Bool {
+        let parsed = AlertRow.splitConnectorToken(query)
+        if !parsed.connector.isEmpty, !connectorName.lowercased().contains(parsed.connector) { return false }
+        return parsed.remaining.isEmpty || searchText.contains(parsed.remaining)
+    }
+
+    /// Whitespace-separated `key=value` tokens, first occurrence winning
+    /// (what the alert humanizer and the hook summary read).
+    static func detailTokens(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for token in raw.split(whereSeparator: \.isWhitespace) {
+            guard let equals = token.firstIndex(of: "=") else { continue }
+            let key = String(token[..<equals])
+            if !key.isEmpty, out[key] == nil { out[key] = String(token[token.index(after: equals)...]) }
+        }
+        return out
+    }
+
+    /// tui/panels/alerts.py::humanize_alert_details — host:port first, then
+    /// mode / environment / status / protocol / scanner_mode, the model's
+    /// short name, and the remaining tokens; max_severity, scanner and
+    /// findings are dropped because the row already shows them.
+    static func humanizeDetails(_ raw: String) -> String {
+        let tokens = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.contains(where: { $0.contains("=") }) else { return raw }
+        var ordered: [(key: String, value: String)] = []
+        var plain: [String] = []
+        var seen = Set<String>()
+        for token in tokens {
+            guard let equals = token.firstIndex(of: "=") else {
+                plain.append(token)
+                continue
+            }
+            let key = String(token[..<equals])
+            if seen.insert(key).inserted {
+                ordered.append((key, String(token[token.index(after: equals)...])))
+            }
+        }
+        func take(_ key: String) -> String? {
+            guard let index = ordered.firstIndex(where: { $0.key == key }) else { return nil }
+            return ordered.remove(at: index).value
+        }
+        var parts: [String] = []
+        let host = take("host") ?? ""
+        let port = take("port") ?? ""
+        if !host.isEmpty, !port.isEmpty {
+            parts.append("\(host):\(port)")
+        } else if !port.isEmpty {
+            parts.append(":\(port)")
+        } else if !host.isEmpty {
+            parts.append(host)
+        }
+        for key in ["mode", "environment", "status", "protocol", "scanner_mode"] {
+            if let value = take(key), !value.isEmpty { parts.append(value) }
+        }
+        if var model = take("model"), !model.isEmpty {
+            if let slash = model.lastIndex(of: "/"), model.index(after: slash) < model.endIndex {
+                model = String(model[model.index(after: slash)...])
+            }
+            parts.append(model)
+        }
+        for key in ["max_severity", "scanner", "findings"] { _ = take(key) }
+        parts.append(contentsOf: ordered.map { "\($0.key)=\($0.value)" })
+        parts.append(contentsOf: plain)
+        return parts.joined(separator: " ")
+    }
 }
 
 // MARK: - Activity (config mutations)
@@ -533,6 +786,128 @@ struct ActivityMutation: Identifiable, Sendable, Hashable {
     var beforeJSON: String
     var afterJSON: String
     var connector: String = ""
+    /// Field changes the record carries (`defenseclaw.admin.diff`, else its
+    /// before / after state), one "path: before -> after" line each.
+    var changes: [String] = []
+
+    /// tui/services/event_models.py::ActivityMutation.target_label.
+    var targetLabel: String {
+        if targetType.isEmpty { return targetID }
+        return targetID.isEmpty ? targetType : "\(targetType)/\(targetID)"
+    }
+
+    /// tui/panels/activity.py::_diff_line — "/.env/NAME: unset -> set" for
+    /// one diff entry. `before` / `after` are nil when the entry omits them.
+    static func diffLine(op: String, path: String, before: String?, after: String?) -> String {
+        var change = ""
+        if before != nil || after != nil {
+            change = "\(before ?? "") -> \(after ?? "")".trimmingCharacters(in: .whitespaces)
+        }
+        let label = path.isEmpty ? op : path
+        if !change.isEmpty, !label.isEmpty { return "\(label): \(change)" }
+        return change.isEmpty ? "\(op) \(path)".trimmingCharacters(in: .whitespaces) : change
+    }
+
+    /// tui/panels/activity.py::_mutation_diff — the field changes of a
+    /// canonical record body: the `defenseclaw.admin.diff` list (a JSON list,
+    /// or its text), else the before / after state.
+    static func changeLines(payload: [String: Any]) -> [String] {
+        var raw: Any? = payload["defenseclaw.admin.diff"]
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            raw = trimmed.isEmpty ? nil : (trimmed.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) })
+        }
+        func scalar(_ value: Any?) -> String? {
+            switch value {
+            case nil, is NSNull: return nil
+            case let text as String: return text
+            case let number as NSNumber: return number.stringValue
+            default: return value.map { String(describing: $0) }
+            }
+        }
+        if let items = raw as? [Any] {
+            let lines = items.prefix(64).compactMap { item -> String? in
+                guard let entry = item as? [String: Any] else { return nil }
+                let line = diffLine(
+                    op: scalar(entry["op"]) ?? "", path: scalar(entry["path"]) ?? "",
+                    before: scalar(entry["before"]), after: scalar(entry["after"])
+                )
+                return line.isEmpty ? nil : String(line.prefix(1024))
+            }
+            if !lines.isEmpty { return lines }
+        }
+        let before = (scalar(payload["defenseclaw.admin.before_state"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = (scalar(payload["defenseclaw.admin.after_state"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !before.isEmpty || !after.isEmpty {
+            return [String(diffLine(op: "replace", path: "", before: before, after: after).prefix(1024))]
+        }
+        return []
+    }
+
+    /// The record body fields the mutation projection reads.
+    static let payloadKeys = [
+        "defenseclaw.operator.id", "enduser.id", "defenseclaw.admin.actor_ref", "actor",
+        "defenseclaw.admin.target_ref", "defenseclaw.config.path", "defenseclaw.policy.id",
+        "defenseclaw.approval.id", "defenseclaw.enforcement.id", "defenseclaw.finding.target_ref", "target",
+        "defenseclaw.config.generation.previous", "defenseclaw.policy.version.previous",
+        "defenseclaw.config.generation", "defenseclaw.policy.version",
+        "defenseclaw.guardrail.reason", "defenseclaw.enforcement.failure_class", "defenseclaw.error.summary",
+        "details", "defenseclaw.admin.operation", "defenseclaw.admin.diff",
+        "defenseclaw.admin.before_state", "defenseclaw.admin.after_state",
+    ]
+
+    /// tui/panels/activity.py::activity_mutations_from_v8_history — one
+    /// Activity mutation from a canonical `compliance.activity` or
+    /// `enforcement.action` row. Rows name what changed (`config:dotenv:NAME`,
+    /// the policy, the webhook) and carry the field diff, instead of
+    /// "compliance.activity/config.change.applied" and no diff.
+    static func canonical(
+        id: String, timestamp: Date?, bucket: String, eventName: String, action: String,
+        actor: String, source: String, details: String, connector: String, payload: [String: Any]
+    ) -> ActivityMutation {
+        let payloadActor = CanonicalPayload.text(
+            payload, "defenseclaw.operator.id", "enduser.id", "defenseclaw.admin.actor_ref", "actor"
+        )
+        let resolvedActor = [payloadActor, actor, source].first { !$0.isEmpty } ?? ""
+        let target = CanonicalPayload.text(
+            payload, "defenseclaw.admin.target_ref", "defenseclaw.config.path", "defenseclaw.policy.id",
+            "defenseclaw.approval.id", "defenseclaw.enforcement.id", "defenseclaw.finding.target_ref", "target"
+        )
+        return ActivityMutation(
+            id: "v8:\(id)", timestamp: timestamp ?? .distantPast,
+            actor: DisplayRedaction.text(resolvedActor, limit: 512),
+            action: DisplayRedaction.text(action.isEmpty ? eventName : action, limit: 512),
+            targetType: "", targetID: DisplayRedaction.text(target, limit: 1024),
+            reason: reason(payload: payload, details: details, eventName: eventName, action: action),
+            versionFrom: CanonicalPayload.text(
+                payload, "defenseclaw.config.generation.previous", "defenseclaw.policy.version.previous"
+            ),
+            versionTo: CanonicalPayload.text(payload, "defenseclaw.config.generation", "defenseclaw.policy.version"),
+            beforeJSON: "", afterJSON: "", connector: DisplayRedaction.text(connector, limit: 128),
+            changes: changeLines(payload: payload).map { DisplayRedaction.text($0, limit: 1024) }
+        )
+    }
+
+    /// tui/panels/activity.py::_mutation_reason — the record's own reason;
+    /// when that only repeats the event name or action, the admin operation
+    /// ("reload applied") instead.
+    static func reason(payload: [String: Any], details: String, eventName: String, action: String) -> String {
+        func text(_ key: String) -> String {
+            if let value = payload[key] as? String { return value.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let value = payload[key] as? NSNumber { return value.stringValue }
+            return ""
+        }
+        let reason = ["defenseclaw.guardrail.reason", "defenseclaw.enforcement.failure_class",
+                      "defenseclaw.error.summary", "details"]
+            .lazy.map(text).first { !$0.isEmpty } ?? details
+        // Free text from the record is masked like every displayed
+        // projection; the operation is a fixed token ("secret_set") and is
+        // shown as written.
+        guard reason == eventName || reason == action else { return DisplayRedaction.text(reason) }
+        let operation = text("defenseclaw.admin.operation")
+        guard !operation.isEmpty, operation != action else { return "" }
+        return String(operation.replacingOccurrences(of: "_", with: " ").prefix(256))
+    }
 }
 
 // MARK: - Logs
@@ -583,6 +958,71 @@ struct CanonicalEvent: Sendable {
     var payloadJSON: String
     var projectionJSON: String
     var payloadOmitted: Bool
+    /// The severity column as stored ("ERROR", "WARNING", …); `severity` is
+    /// its display bucket.
+    var rawSeverity: String = ""
+    /// Correlation and context columns (empty on schemas without them).
+    var runID: String = ""
+    var traceID: String = ""
+    var requestID: String = ""
+    var sessionID: String = ""
+    var redactionProfile: String = ""
+    var target: String = ""
+}
+
+/// tui/services/judge_history.py::_HISTORY_COLUMNS — the judge_responses
+/// columns the history view reads (`raw` is `raw_response` in the audit
+/// database of an older install).
+enum JudgeHistoryColumns {
+    static let all = [
+        "id", "timestamp", "kind", "direction", "action", "severity", "latency_ms", "inspected_model",
+        "model", "request_id", "trace_id", "run_id", "input_hash", "confidence", "fail_closed_applied",
+        "prompt_template_id", "parse_error", "raw",
+    ]
+}
+
+/// Reads of a canonical record body (`payload_json`, or the projected
+/// record's `body`), as the TUI's services/v8_event_history.py does.
+enum CanonicalPayload {
+    /// payload_text: the first key holding a non-empty string or a number
+    /// (a boolean reads "true" / "false"), trimmed; "" when none does.
+    static func text(_ payload: [String: Any], _ keys: [String]) -> String {
+        for key in keys {
+            guard let value = payload[key] else { continue }
+            if let number = value as? NSNumber, !(value is String) {
+                if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
+                let text = number.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { return text }
+            } else if let string = value as? String {
+                let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { return text }
+            }
+        }
+        return ""
+    }
+
+    static func text(_ payload: [String: Any], _ keys: String...) -> String {
+        text(payload, keys)
+    }
+
+    /// A JSON object, or [:] for anything else (including oversized or
+    /// malformed text).
+    static func object(_ text: String) -> [String: Any] {
+        guard !text.isEmpty, let data = text.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return [:] }
+        return object
+    }
+
+    /// The record body of an audit row: `payload_json`, else `$.body` of the
+    /// projected record — a `legacy.audit.*` compatibility row keeps no
+    /// payload_json since runtime 1.0.10 (hook_metrics.hook_decision_body_sql,
+    /// v8_event_history._decode_v8_event_history_rows).
+    static func body(payloadJSON: String, projectionJSON: String) -> [String: Any] {
+        let payload = object(payloadJSON)
+        if !payload.isEmpty { return payload }
+        return (object(projectionJSON)["body"] as? [String: Any]) ?? [:]
+    }
 }
 
 enum LogStream: String, CaseIterable, Identifiable {
@@ -601,6 +1041,26 @@ struct LogRow: Identifiable, Sendable {
     var message: String
     var rawJSON: String
     var connector: String = ""
+    /// The severity as the record states it ("ERROR", "WARNING", …) for the
+    /// exact-severity chips; "" on plain log lines.
+    var rawSeverity: String = ""
+    /// Labelled detail rows of a canonical event
+    /// (tui/services/gateway_log_views.py::detail_pairs).
+    var fields: [InventoryField] = []
+
+    /// The text the preset filters read, lowercased. A structured row has no
+    /// rendered line of its own, so its severity, type and action stand in
+    /// for the words the TUI prints ("V8 INFO …", "VERDICT BLOCK HIGH …");
+    /// a plain log line is matched as written.
+    var filterText: String {
+        switch stream {
+        case .gateway, .watchdog:
+            return " \(message) ".lowercased()
+        case .verdicts, .otel:
+            let severityWord = rawSeverity.isEmpty ? severity.rawValue : rawSeverity
+            return " \(severityWord) \(eventType) \(action) \(connector.isEmpty ? "" : "connector=\(connector) ")\(message) ".lowercased()
+        }
+    }
 }
 
 /// Filter presets ported from the TUI's FILTER_PRESETS.
@@ -619,18 +1079,79 @@ enum LogPreset: String, CaseIterable, Identifiable {
         "started", "stopped",
     ]
 
+    /// tui/panels/logs.py ACTIONABLE_LOG_PATTERNS / LOW_SIGNAL_LOG_PATTERNS.
+    private static let actionablePatterns = [
+        "critical", " high ", "severity=high", "severity:high", "error", "fatal", "panic", "warn",
+        "block", "blocked", "deny", "denied", "reject", "rejected", "quarantine", "fail", "failed", "failure",
+    ]
+    private static let lowSignalPatterns = [
+        " info ", "severity=info", "severity:info", " low ", "severity=low", "severity:low",
+        " medium ", "severity=medium", "severity:medium",
+    ]
+
+    /// tui/panels/logs.py::_line_has_actionable_signal — a line that names a
+    /// failure or a block is kept; one marked INFO / LOW / MEDIUM without
+    /// such a word is not; a line with no severity marker at all is kept.
+    static func hasActionableSignal(_ lowercasedLine: String) -> Bool {
+        if actionablePatterns.contains(where: { lowercasedLine.contains($0) }) { return true }
+        return !lowSignalPatterns.contains { lowercasedLine.contains($0) }
+    }
+
     func matches(_ row: LogRow) -> Bool {
-        let msg = row.message.lowercased()
+        matches(lowercasedLine: row.filterText)
+    }
+
+    /// tui/panels/logs.py::line_matches_current_filter, preset half.
+    func matches(lowercasedLine line: String) -> Bool {
         switch self {
         case .all: return true
-        case .noNoise: return !Self.noisePatterns.contains { msg.contains($0) }
-        case .important: return Self.importantKeywords.contains { msg.contains($0) }
-        case .errors: return row.severity >= .high
-        case .warningsPlus: return row.severity >= .medium
-        case .scan: return row.eventType == "scan" || msg.contains("scan")
-        case .drift: return msg.contains("drift")
-        case .guardrail: return msg.contains("guardrail") || msg.contains("verdict") || msg.contains("judge")
-        case .hooks: return row.eventType == "hook" || msg.contains("hook")
+        case .noNoise:
+            return !Self.noisePatterns.contains { line.contains($0) } && Self.hasActionableSignal(line)
+        case .important: return Self.importantKeywords.contains { line.contains($0) }
+        case .errors: return ["error", "fatal", "panic"].contains { line.contains($0) }
+        case .warningsPlus: return ["error", "fatal", "panic", "warn"].contains { line.contains($0) }
+        case .scan: return line.contains("scan") || line.contains("finding")
+        case .drift: return line.contains("drift") || line.contains("rescan")
+        case .guardrail: return line.contains("guardrail") || line.contains("guard")
+        case .hooks: return line.contains("hook")
+        }
+    }
+}
+
+/// The Logs severity chips (tui/services/gateway_log_views.py
+/// SEVERITY_FILTERS): an exact severity, or HIGH+ for HIGH and CRITICAL.
+enum LogSeverityFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = ""
+    case critical = "CRITICAL"
+    case high = "HIGH"
+    case highPlus = "HIGH+"
+    case medium = "MEDIUM"
+    case low = "LOW"
+    case info = "INFO"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "Any severity"
+        case .critical: "Critical"
+        case .high: "High"
+        case .highPlus: "High+"
+        case .medium: "Medium"
+        case .low: "Low"
+        case .info: "Info"
+        }
+    }
+
+    /// gateway_log_views.py::_matches_structured_filters, severity half.
+    /// `rawSeverity` is the record's own word; plain lines fall back to the
+    /// parsed bucket.
+    func matches(rawSeverity: String, bucket: Severity) -> Bool {
+        let stated = rawSeverity.isEmpty ? bucket.rawValue : rawSeverity.uppercased()
+        switch self {
+        case .all: return true
+        case .highPlus: return stated == "HIGH" || stated == "CRITICAL"
+        default: return stated == rawValue
         }
     }
 }
@@ -731,6 +1252,10 @@ struct AIUsageSnapshot: Sendable {
     var result: String = ""
     var errors: Int = 0
     var detectorErrors: [String: String] = [:]
+    /// What config.yaml says (`ai_discovery.enabled`). The gateway does not
+    /// report it; the reader adds it from the config it already holds, as the
+    /// TUI does (app._fetch_ai_usage_snapshot "configured_enabled").
+    var configuredEnabled: Bool?
 
     var isPartial: Bool {
         result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -773,10 +1298,28 @@ struct AIUsageSnapshot: Sendable {
         if newSignals != 0 { parts.append("new=\(newSignals)") }
         if changedSignals != 0 { parts.append("changed=\(changedSignals)") }
         if goneSignals != 0 { parts.append("gone=\(goneSignals)") }
-        parts.append("files=\(filesScanned)")
+        // The daemon's stored summary has no file count until a scan runs in
+        // this session; "files=0" would contradict the CLI.
+        if filesScanned != 0 { parts.append("files=\(filesScanned)") }
+        // A scan that did not complete, and what failed, are part of the
+        // header (ai_discovery_state.header_parts).
+        let scanResult = result.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !scanResult.isEmpty, !["ok", "success", "complete"].contains(scanResult) {
+            parts.append("scan=\(scanResult)")
+        }
+        if errors != 0 {
+            parts.append("errors=\(errors)")
+        } else if !detectorErrors.isEmpty {
+            parts.append("errors=\(detectorErrors.count)")
+        }
         parts.append("model-lookup=\(lookupModelProvenanceOnline ? "online" : "offline")")
         return parts
     }
+
+    /// Config turns discovery on, but the running gateway has not started it
+    /// (ai_discovery_state.AIUsageSnapshot.restart_pending): the Enable
+    /// command then only has to restart the gateway.
+    var restartPending: Bool { !enabled && configuredEnabled == true }
 }
 
 /// The diagnostic subset of an AI-discovery summary. Keeping coercion in the
@@ -1594,6 +2137,7 @@ enum AIDiscoveryGrouping {
         var parts = ["model: id=\(modelID)"]
         for (label, value) in [
             ("status", model.status), ("format", model.format),
+            ("provider", model.provider),
             ("recipe", model.recipe), ("modality", model.modality),
             ("relevance", model.relevance), ("owner", model.ownerApplication),
             ("device", model.device),
@@ -2015,6 +2559,9 @@ struct InventoryConnectorSummary: Identifiable, Sendable {
     var live: Bool
     var errors: Int
     var counts: [InventoryCategory: Int]
+    /// The TUI's Summary rows for this connector's snapshot
+    /// (inventory_state.summary_table_rows), shown in the inspector.
+    var details: [InventoryField] = []
     var id: String { connector.isEmpty ? "default" : connector }
 
     var total: Int { counts.values.reduce(0, +) }
@@ -2038,6 +2585,8 @@ struct RegistrySource: Identifiable, Sendable, Hashable {
     var warningCount: Int = 0
     var blockedCount: Int = 0
     var errorCount: Int = 0
+    /// Entries an operator rejected (registry_cache.SourceIndex.rejected_count).
+    var rejectedCount: Int = 0
     var indexError: String?
 }
 
@@ -2055,6 +2604,9 @@ struct RegistryEntry: Identifiable, Sendable, Hashable {
     var arguments: [String]
     var url: String
     var sourceURL: String
+    /// Why the entry's scan failed (`error` of a verdict row, runtime 1.0.13
+    /// registry_cache.RegistryEntryRow.error); shown display-safe.
+    var error: String = ""
 
     var id: String { "\(sourceID)/\(type)/\(name)/\(location)" }
 
@@ -2130,9 +2682,14 @@ enum GatewayErrorBody {
     /// The sandbox API's {"code","error"} refusal sentence; admin refusals
     /// start with the organization-policy sentence (sandboxapi.AdminMessage).
     static func sandboxMessage(body: String) -> String? {
+        // sandboxapi/errors.go Code*: every code a daemon answers with.
+        // backend_unsupported and rule_unenforceable came with the sandbox
+        // backends (runtime 1.0.12); unsynced and needs_copy are the stop
+        // and run refusals of a MicroVM gateway.
         let codes: Set<String> = [
-            "disabled", "unavailable", "invalid_request", "not_found", "conflict", "admin_violation",
-            "policy_violation", "pack_invalid", "image_unavailable", "policy_rejected", "upstream_error",
+            "disabled", "unavailable", "invalid_request", "not_found", "conflict", "unsynced", "needs_copy",
+            "admin_violation", "policy_violation", "pack_invalid", "backend_unsupported", "rule_unenforceable",
+            "image_unavailable", "policy_rejected", "upstream_error", "internal",
         ]
         guard let data = body.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2221,6 +2778,70 @@ enum DCDates {
             return parse(Double(n))
         }
         return nil
+    }
+
+    /// `parse` for the timestamp shape the gateway writes on every audit
+    /// row — `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` — without the
+    /// formatter, which costs about 50 µs a call (a pulse reads a thousand
+    /// rows). The result is the formatter's own: the fraction is cut to
+    /// milliseconds. Any other text, and any out-of-range field, goes to
+    /// `parse`, so the two never disagree.
+    static func fastParse(_ raw: Any?) -> Date? {
+        guard let text = raw as? String else { return parse(raw) }
+        let bytes = Array(text.utf8)
+        func digits(_ start: Int, _ count: Int) -> Int? {
+            guard start + count <= bytes.count else { return nil }
+            var out = 0
+            for index in start..<(start + count) {
+                guard bytes[index] >= 48, bytes[index] <= 57 else { return nil }
+                out = out * 10 + Int(bytes[index] - 48)
+            }
+            return out
+        }
+        guard bytes.count >= 20,
+              let year = digits(0, 4), bytes[4] == 45, let month = digits(5, 2), bytes[7] == 45,
+              let day = digits(8, 2), bytes[10] == 84,
+              let hour = digits(11, 2), bytes[13] == 58, let minute = digits(14, 2), bytes[16] == 58,
+              let second = digits(17, 2),
+              year >= 1970, year <= 9999, (1...12).contains(month), hour < 24, minute < 60, second < 60
+        else { return parse(text) }
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        let monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        guard day >= 1, day <= monthDays[month - 1] else { return parse(text) }
+        var index = 19
+        var milliseconds = 0
+        if bytes[index] == 46 {
+            index += 1
+            var count = 0
+            while index < bytes.count, bytes[index] >= 48, bytes[index] <= 57 {
+                if count < 3 { milliseconds = milliseconds * 10 + Int(bytes[index] - 48) }
+                count += 1
+                index += 1
+            }
+            guard count > 0, count <= 9 else { return parse(text) }
+            for _ in min(count, 3)..<3 { milliseconds *= 10 }
+        }
+        var offsetSeconds = 0
+        guard index < bytes.count else { return parse(text) }
+        if bytes[index] == 90 {
+            guard index + 1 == bytes.count else { return parse(text) }
+        } else if bytes[index] == 43 || bytes[index] == 45 {
+            guard index + 6 == bytes.count, bytes[index + 3] == 58,
+                  let hours = digits(index + 1, 2), let minutes = digits(index + 4, 2),
+                  hours < 24, minutes < 60 else { return parse(text) }
+            offsetSeconds = (hours * 3600 + minutes * 60) * (bytes[index] == 45 ? -1 : 1)
+        } else {
+            return parse(text)
+        }
+        // Days from the civil date (proleptic Gregorian).
+        let shiftedYear = month <= 2 ? year - 1 : year
+        let era = shiftedYear / 400
+        let yearOfEra = shiftedYear - era * 400
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offsetSeconds
+        return Date(timeIntervalSince1970: Double(seconds) + Double(milliseconds) / 1000)
     }
 
     static func relative(_ date: Date?) -> String {

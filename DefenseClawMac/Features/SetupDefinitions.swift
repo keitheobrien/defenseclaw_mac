@@ -121,10 +121,11 @@ enum TUIWizards {
     private static let connector = WizardDefinition(
         id: "connector", title: "Connector Setup", icon: "cable.connector",
         blurb: "Add or re-run a connector, choose the active hook connector set (batch), or remove one.",
-        baseArgs: ["setup"], // unused — commandBuilder supplies the full argv
+        baseArgs: ["setup"], // unused — the builder supplies the full argv
 
-        commandBuilder: connectorCommands,
         validation: connectorValidation,
+        liveDefaults: connectorLiveDefaults,
+        baselineCommandBuilder: connectorCommands,
         fields: [
             WizardField(key: "action", label: "Action", kind: .choice(options: ["setup", "batch", "remove"]),
                         defaultValue: "setup",
@@ -147,10 +148,14 @@ enum TUIWizards {
             WizardField(key: "mode", label: "Guardrail mode", kind: .choice(options: ["observe", "action"]),
                         defaultValue: "observe",
                         visibleWhen: (key: "action", equals: ["setup", "batch"])),
+            // Seeded from guardrail.scanner_mode (connectorLiveDefaults) and
+            // sent only when changed: `setup openclaw` keeps the configured
+            // scanner mode when the flag is omitted.
             WizardField(key: "scanner-mode", label: "Scanner mode", kind: .choice(options: ["local", "remote", "both"]),
-                        defaultValue: "local",
+                        defaultValue: guardrailRuntimeDefaults.scannerMode,
                         visibleWhen: (key: "action", equals: ["setup"]),
-                        visibleWhen2: (key: "connector", equals: proxyConnectors)),
+                        visibleWhen2: (key: "connector", equals: proxyConnectors),
+                        help: "Where scans run: on this machine, in the Cisco AI Defense cloud, or both."),
             WizardField(key: "replace", label: "Replace existing", kind: .bool, defaultValue: "no",
                         visibleWhen: (key: "action", equals: ["setup"]),
                         visibleWhen2: (key: "connector", equals: hookConnectors),
@@ -169,8 +174,25 @@ enum TUIWizards {
         ]
     )
 
+    /// tui/panels/setup.py connector_setup_wizard_fields: Scanner Mode opens
+    /// on guardrail.scanner_mode (the loader default where config.yaml has
+    /// none), not on a fixed "local".
+    static func connectorLiveDefaults(_ raw: YAMLNode) -> [String: String] {
+        ["scanner-mode": configuredScannerMode(raw)]
+    }
+
+    /// guardrail.scanner_mode as the runtime loads it (config.py
+    /// _merge_guardrail: "both" when unset).
+    static func configuredScannerMode(_ raw: YAMLNode) -> String {
+        let configured = raw["guardrail.scanner_mode"]?.string?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        return ["local", "remote", "both"].contains(configured) ? configured : guardrailRuntimeDefaults.scannerMode
+    }
+
     /// Mirrors the TUI connector-wizard argv builder (`_build_connector_setup_args`).
-    private static func connectorCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
+    /// `opened` is what the form opened on: Scanner Mode is sent only when
+    /// the operator changed it, so re-running setup for a proxy connector
+    /// never resets a configured `both` / `remote` to the form's default.
+    static func connectorCommands(_ v: [String: String], _ opened: [String: String]) -> [[String]] {
         let action = value(v, "action", "setup")
         let restartOff = value(v, "restart", "yes") == "no"
 
@@ -199,7 +221,8 @@ enum TUIWizards {
         append(v, "mode", flag: "--mode", to: &args)
         if restartOff { args.append("--no-restart") }
         if proxyConnectors.contains(connector) {
-            append(v, "scanner-mode", flag: "--scanner-mode", to: &args)
+            appendChanged(v, opened, "scanner-mode", flag: "--scanner-mode", to: &args,
+                          fallback: guardrailRuntimeDefaults.scannerMode)
             return [args]
         }
         flag(v, "replace", "--replace", to: &args)
@@ -237,10 +260,15 @@ enum TUIWizards {
         fields: [
             // fill-missing is terminal-only: it prompts per missing key with
             // no non-interactive path and would hang a GUI-spawned process.
-            WizardField(key: "action", label: "Action", kind: .choice(options: ["list", "check", "set"]),
-                        defaultValue: "list"),
+            // list-missing names the unset required keys, to set one by one.
+            WizardField(key: "action", label: "Action", kind: .choice(options: ["list", "list-missing", "check", "set", "remove"]),
+                        defaultValue: "list",
+                        help: "list / check show which keys are set; list-missing the required ones that are not; set stores one key; "
+                            + "remove deletes one from the .env file. To be asked for every missing key in turn, run "
+                            + "`defenseclaw keys fill-missing` in a terminal.",
+                        legacyKind: .choice(options: ["list", "check", "set"])),
             WizardField(key: "env", label: "Environment variable", kind: .text(placeholder: "OPENAI_API_KEY"),
-                        visibleWhen: (key: "action", equals: ["set"])),
+                        visibleWhen: (key: "action", equals: ["set", "remove"])),
             WizardField(key: "secret", label: "Secret value", kind: .secure(placeholder: "Written through hidden stdin"),
                         visibleWhen: (key: "action", equals: ["set"]),
                         help: "The value is never placed in argv or the command preview."),
@@ -319,12 +347,72 @@ enum TUIWizards {
                         help: "Optional for every provider; local and custom providers commonly require it."),
             WizardField(key: "timeout", label: "Timeout (seconds)", kind: .text(placeholder: "30"), defaultValue: "30"),
             WizardField(key: "max-retries", label: "Max retries", kind: .text(placeholder: "2"), defaultValue: "2"),
+            WizardField(key: "instance-name", label: "Instance name", kind: .text(placeholder: "optional"),
+                        help: "Custom-provider instance from `setup provider add` (optional).", minimumRuntimeMajor: 1),
             WizardField(key: "bedrock-region", label: "AWS region", kind: .text(placeholder: "us-east-1"),
                         visibleWhen: (key: "provider", equals: ["bedrock"])),
-            WizardField(key: "bedrock-auth-mode", label: "Bedrock auth", kind: .choice(options: ["api_key", "iam_credentials", "profile", "instance_role"]),
-                        defaultValue: "api_key", visibleWhen: (key: "provider", equals: ["bedrock"])),
+            WizardField(key: "bedrock-auth-mode", label: "Bedrock auth", kind: .choice(options: bedrockAuthModes),
+                        defaultValue: "api_key", visibleWhen: (key: "provider", equals: ["bedrock"]),
+                        help: "api_key: a Bedrock API key; iam_credentials: access key env vars; profile: an AWS profile; instance_role: the host's IAM role."),
         ]
+        // The provider groups of the TUI form (setup.py _llm_wizard_fields_for):
+        // each shows for its provider only, so a stale value never rides along.
+        + llmProviderGroupFields
     )
+
+    private static let llmProviderGroupFields: [WizardField] = {
+        typealias Rule = (key: String, equals: [String])
+        let bedrock: Rule = (key: "provider", equals: ["bedrock"])
+        let vertex: Rule = (key: "provider", equals: ["vertex_ai"])
+        let azure: Rule = (key: "provider", equals: ["azure"])
+        let tls: Rule = (key: "provider", equals: regionalOrCustomProviders)
+        func text(_ key: String, _ label: String, _ placeholder: String, when: Rule, when2: Rule? = nil, help: String = "") -> WizardField {
+            WizardField(key: key, label: label, kind: .text(placeholder: placeholder), visibleWhen: when, visibleWhen2: when2,
+                        help: help, minimumRuntimeMajor: 1)
+        }
+        return [
+            text("bedrock-access-key-env", "AWS access-key env", "AWS_ACCESS_KEY_ID", when: bedrock,
+                 when2: (key: "bedrock-auth-mode", equals: ["iam_credentials"]), help: "Env var holding the AWS access key ID."),
+            text("bedrock-secret-key-env", "AWS secret-key env", "AWS_SECRET_ACCESS_KEY", when: bedrock,
+                 when2: (key: "bedrock-auth-mode", equals: ["iam_credentials"]), help: "Env var holding the AWS secret access key."),
+            text("bedrock-session-token-env", "AWS session-token env", "AWS_SESSION_TOKEN", when: bedrock,
+                 when2: (key: "bedrock-auth-mode", equals: ["iam_credentials"]),
+                 help: "Env var holding the AWS session token (temporary credentials)."),
+            text("bedrock-profile-name", "AWS profile name", "default", when: bedrock,
+                 when2: (key: "bedrock-auth-mode", equals: ["profile"]), help: "AWS profile name from ~/.aws/config."),
+            text("bedrock-inference-profile", "Inference profile prefix", "us.", when: bedrock,
+                 help: "Inference-profile prefix for cross-region models, e.g. us."),
+            text("bedrock-deployment", "Bedrock aliases", "alias=model-id,fast=model-id", when: bedrock,
+                 help: "alias=model-id pairs, comma-separated."),
+
+            text("vertex-project-id", "Vertex project ID", "gcp-project", when: vertex, help: "GCP project that hosts Vertex AI."),
+            text("vertex-region", "Vertex region", "us-central1", when: vertex, help: "GCP location, e.g. us-central1."),
+            WizardField(key: "vertex-auth-mode", label: "Vertex auth", kind: .choice(options: [""] + vertexAuthModes), visibleWhen: vertex,
+                        help: "service_account: a key file; adc: gcloud application-default credentials; workload_identity: the workload's own identity.",
+                        minimumRuntimeMajor: 1),
+            text("vertex-service-account-json-env", "Service-account JSON env", "GOOGLE_APPLICATION_CREDENTIALS", when: vertex,
+                 help: "Env var holding the path to the service-account JSON file."),
+
+            text("azure-endpoint", "Azure endpoint", "https://name.openai.azure.com", when: azure),
+            text("azure-api-version", "Azure API version", "2024-10-21", when: azure),
+            WizardField(key: "azure-auth-mode", label: "Azure auth", kind: .choice(options: [""] + azureAuthModes), visibleWhen: azure,
+                        help: "api_key: an Azure OpenAI key; managed_identity: the host's managed identity.", minimumRuntimeMajor: 1),
+            text("azure-deployment-alias", "Azure deployment aliases", "model=deployment", when: azure,
+                 help: "model=deployment pairs, comma-separated."),
+
+            text("tls-ca-cert-file", "TLS CA cert file", "/path/to/ca.pem", when: tls, help: "PEM CA bundle for self-signed endpoints."),
+            WizardField(key: "insecure-skip-verify", label: "Disable TLS verification", kind: .flagOnly, defaultValue: "no",
+                        visibleWhen: tls, help: "Lab use only.", minimumRuntimeMajor: 1),
+
+            WizardField(key: "inherit-from", label: "Inherit from", kind: .choice(options: [""] + llmInheritPaths),
+                        help: "Copy a sibling LLM block before applying flags (optional).", minimumRuntimeMajor: 1),
+            WizardField(key: "ping", label: "Ping after save", kind: .bool, defaultValue: "no",
+                        help: "Send a one-shot reachability probe after saving (tests the model and its key).", minimumRuntimeMajor: 1),
+        ]
+    }()
+
+    /// cli_choices.LLM_INHERIT_PATHS (`setup llm --inherit-from`).
+    static let llmInheritPaths = ["guardrail", "guardrail.judge", "scanners.skill", "scanners.mcp", "scanners.plugin"]
 
     static func llmLiveDefaults(_ raw: YAMLNode) -> [String: String] {
         var out: [String: String] = [:]
@@ -571,33 +659,246 @@ enum TUIWizards {
     }
 
     /// What `defenseclaw sandbox doctor --json` says about this machine for
-    /// the Sandbox wizard (tui/panels/setup.py sandbox_machine_check):
-    /// whether setup must install OpenShell (openshell_install, or on an
-    /// older doctor a failed openshell-cli check), whether it offers an
-    /// in-place upgrade (openshell_upgrade), and the release it installs.
+    /// the Sandbox wizard (tui/panels/setup.py SandboxMachineCheck).
     struct SandboxMachineCheck: Equatable {
+        /// Setup must install OpenShell (openshell_install, or on an older
+        /// doctor a failed openshell-cli check).
         var openshellNeeded = false
+        /// A supported release older than the one setup installs, which it
+        /// upgrades in place with the install's consent.
         var openshellUpgrade = false
+        /// The release setup installs, as the doctor names it.
         var release = ""
+        /// One doctor check per line: Docker, Landlock, OpenShell, bind mounts.
+        var summary = ""
+        /// What the doctor says about OpenShell (the Install OpenShell hint).
+        var openshellDetail = ""
+        /// DoctorReport.GatewayUnmanaged: an OpenShell installed another way
+        /// than the Homebrew formula whose service DefenseClaw restarts the
+        /// gateway through; setup cannot restart it or change its telemetry.
+        var unmanaged = false
+        /// The first failing check setup stops on with OpenShell installed.
+        var attention = ""
+        /// openshell.MicroVMStartsOnMac: this OpenShell (the one setup
+        /// installs when none is) starts MicroVMs on a Mac.
+        var microvmStarts = false
     }
 
+    /// openshell.MicroVMStartsOnMacMin (setup.py _MICROVM_STARTS_ON_MAC_MIN).
+    static let sandboxMicroVMStartsOnMacMinimum = [0, 1, 9]
+
+    /// setup.py microvm_starts_on_mac: whether OpenShell `version` (a
+    /// prerelease is before its release) starts MicroVMs on a Mac.
+    static func microVMStartsOnMac(_ version: String) -> Bool {
+        let text = version.trimmingCharacters(in: .whitespaces)
+        guard let match = text.range(of: #"^v?\d+\.\d+\.\d+"#, options: .regularExpression) else { return false }
+        let found = text[match].drop { $0 == "v" }.split(separator: ".").compactMap { Int($0) }
+        guard found.count == 3 else { return false }
+        if found == sandboxMicroVMStartsOnMacMinimum {
+            let rest = text[match.upperBound...]
+            return !(rest.hasPrefix("-") || rest.hasPrefix("~"))
+        }
+        return sandboxMicroVMStartsOnMacMinimum.lexicographicallyPrecedes(found)
+    }
+
+    /// The checks setup stops on, in its order, when it does not install
+    /// OpenShell (setup.py _SETUP_STOPS).
+    private static let sandboxSetupStops = ["openshell-cli", "gateway-registration", "mtls-permissions", "gateway-version", "gateway-service"]
+
+    /// setup.py sandbox_machine_check: summarize a `sandbox doctor --json`
+    /// report. OpenShell counts as needed exactly when `sandbox setup` offers
+    /// to install it; with OpenShell installed, the first failing check setup
+    /// stops on is shown with the doctor's fix (installing would change
+    /// nothing). An OpenShell installed another way than the Homebrew formula
+    /// is marked: setup uses its gateway but cannot restart it.
     static func sandboxMachineCheck(from output: String) -> SandboxMachineCheck? {
         guard let start = output.firstIndex(of: "{"),
               let data = String(output[start...]).data(using: .utf8),
               let report = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return nil }
-        var check = SandboxMachineCheck()
-        if let install = report["openshell_install"] as? Bool {
-            check.openshellNeeded = install
-        } else {
-            let checks = (report["checks"] as? [[String: Any]]) ?? []
-            let cli = checks.first { ($0["id"] as? String) == "openshell-cli" }
-            let status = ((cli?["status"] as? String) ?? "").lowercased()
-            check.openshellNeeded = cli == nil || status.isEmpty || status == "fail"
+        var checks: [String: [String: Any]] = [:]
+        for case let item as [String: Any] in (report["checks"] as? [Any]) ?? [] {
+            if let id = item["id"] as? String, !id.isEmpty { checks[id] = item }
         }
-        check.openshellUpgrade = !check.openshellNeeded && (report["openshell_upgrade"] as? Bool) == true
-        check.release = ((report["openshell_install_version"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-        return check
+        func text(_ value: Any?) -> String { ((value as? String) ?? "").trimmingCharacters(in: .whitespaces) }
+        func status(_ id: String) -> String { text(checks[id]?["status"]).lowercased() }
+        func detail(_ id: String) -> String { text(checks[id]?["detail"]) }
+        /// The doctor's fix of a check, as setup prints it, else its detail.
+        func fix(_ id: String) -> String {
+            let fix = checks[id]?["fix"] as? [String: Any] ?? [:]
+            let summary = text(fix["summary"])
+            let command = text(fix["command"])
+            guard !summary.isEmpty else { return detail(id) }
+            return summary + (command.isEmpty ? "" : " (`\(command)`)")
+        }
+        let glyphs = ["pass": "✓", "warn": "⚠", "fail": "✗"]
+
+        // The driver the gateway runs, else the one its files configure. On a
+        // Mac setup's MicroVM question defaults to no, which --non-interactive
+        // takes: the docker driver's needs count there, bind mounts included.
+        let driver = text(report["driver"]).nonEmpty ?? text(report["configured_driver"])
+        let onMicroVM = !(driver.isEmpty || driver == "docker")
+        let mac = detail("platform").hasPrefix("darwin/")
+        let microvm = onMicroVM && !mac
+        var parts: [String] = []
+        let docker = status("docker")
+        if !docker.isEmpty {
+            let version = text(report["docker_version"])
+            let line = docker == "pass"
+                ? "Docker \(version)".trimmingCharacters(in: .whitespaces)
+                : "Docker: \(detail("docker").nonEmpty ?? docker)"
+            parts.append("\(glyphs[docker] ?? "·") \(line)")
+        }
+        let landlock = status("landlock")
+        if let glyph = glyphs[landlock] {
+            // The MicroVM's own kernel enforces it (sandboxcli.machineLine).
+            parts.append(onMicroVM ? "\(glyph) Landlock (MicroVM)"
+                         : "\(glyph) Landlock" + (landlock == "pass" ? " \(detail("landlock"))" : ""))
+        }
+
+        let cli = status("openshell-cli")
+        let service = report["service"] as? [String: Any] ?? [:]
+        let withoutService = !["", "fail"].contains(cli) && (service["installed"] as? Bool) != true
+        let manager = text(service["manager"])
+        let unmanaged = withoutService && ["systemd", "brew"].contains(manager)
+        // A doctor older than openshell_install: a failed CLI check.
+        let needed = !unmanaged && ((report["openshell_install"] as? Bool) ?? ["", "fail"].contains(cli))
+        // Else the first failing check setup stops on, with the doctor's fix.
+        var attention = needed ? "" : (sandboxSetupStops.first { status($0) == "fail" } ?? "")
+        let version = text(report["cli_version"])
+        let name = version.isEmpty ? "OpenShell" : "OpenShell \(version)"
+        let release = text(report["openshell_install_version"])
+        let upgrade = !needed && !unmanaged && attention.isEmpty && (report["openshell_upgrade"] as? Bool) == true
+
+        var openshell = ""
+        if unmanaged {
+            let location = text(report["cli_path"])
+            let how: String
+            if manager == "systemd" {
+                parts.append("⚠ \(name) has no openshell-gateway user service")
+                how = ", without the openshell-gateway user service DefenseClaw starts and restarts the gateway through on Linux"
+            } else {
+                parts.append("⚠ \(name) is not from Homebrew's nvidia/openshell formula")
+                how = " than the nvidia/openshell/openshell Homebrew formula, whose service DefenseClaw starts and restarts the gateway through"
+            }
+            openshell = "\(name)\(location.isEmpty ? "" : " at \(location)") was installed another way\(how): setup uses its gateway "
+                + "as it runs, but DefenseClaw cannot start or restart it; after a gateway change, restart it yourself, the way you started it"
+        }
+        if attention == "openshell-cli" {
+            // One newer than supported, which the install step does not downgrade.
+            openshell = "OpenShell needs attention: \(fix(attention).nonEmpty ?? "not supported")"
+            parts.append("✗ OpenShell " + (detail("openshell-cli").nonEmpty ?? "not supported"))
+        } else if !attention.isEmpty {
+            openshell = "the OpenShell gateway needs attention: \(fix(attention).nonEmpty ?? "not answering")"
+            let gateway = text(report["gateway_version"])
+            if attention == "gateway-version", !gateway.isEmpty, gateway != version {
+                parts.append("✗ \(name), but the gateway runs \(gateway)")
+            } else if status("gateway-service") == "fail" {
+                parts.append(gateway.isEmpty ? "✗ OpenShell gateway not running" : "✗ OpenShell gateway service stopped")
+            } else {
+                parts.append("✗ OpenShell gateway needs attention")
+            }
+        } else if unmanaged {
+            // Described above.
+        } else if !needed {
+            openshell = "\(name) is installed"
+            if upgrade {
+                // The CLI check says what the newer release fixes.
+                let why = detail("openshell-cli").components(separatedBy: "; ").dropFirst().joined(separator: "; ")
+                if !why.isEmpty { openshell += "; \(why)" }
+                parts.append(release.isEmpty ? "⚠ \(name): an upgrade is available" : "⚠ \(name) (\(release) available)")
+            }
+            if status("gateway-service") == "warn" {
+                parts.append("⚠ \(name): \(detail("gateway-service").nonEmpty ?? "gateway service needs attention")")
+            } else if !upgrade {
+                parts.append("✓ \(name)")
+            }
+        } else if detail("openshell-cli").contains("not on PATH") {
+            openshell = "OpenShell is not installed"
+            parts.append("✗ OpenShell not installed")
+        } else {
+            openshell = "OpenShell needs attention: \(detail("openshell-cli").nonEmpty ?? "not found")"
+            parts.append("✗ OpenShell " + (detail("openshell-cli").nonEmpty ?? "not found"))
+        }
+
+        let vmDriver = microvm ? status("vm-driver") : ""
+        if vmDriver == "pass" {
+            parts.append("✓ MicroVM driver")
+        } else if let glyph = glyphs[vmDriver] {
+            parts.append("\(glyph) MicroVM driver: \(detail("vm-driver").nonEmpty ?? vmDriver)")
+        }
+        // Setup gets to the MicroVM driver past the gateway checks only.
+        if vmDriver == "fail", !needed, attention.isEmpty {
+            attention = "vm-driver"
+            openshell = "the MicroVM driver needs attention: \(fix("vm-driver").nonEmpty ?? "not ready")"
+        }
+        let mounts = microvm ? "" : status("bind-mounts")
+        if mounts == "pass" {
+            parts.append("✓ bind mounts")
+        } else if ["warn", "fail"].contains(mounts) {
+            parts.append(detail("bind-mounts").hasPrefix("disabled") ? "✗ bind mounts off" : "✗ bind mounts: " + detail("bind-mounts"))
+        }
+        // No version at all is no OpenShell yet, which setup installs as its
+        // own release (openshell.MicroVMStartsOnMac, GAP-1786).
+        let vmVersion = version.nonEmpty ?? release
+        return SandboxMachineCheck(
+            openshellNeeded: needed,
+            openshellUpgrade: upgrade,
+            release: release,
+            summary: parts.joined(separator: "\n"),
+            openshellDetail: openshell,
+            unmanaged: unmanaged,
+            attention: attention,
+            microvmStarts: mac && (vmVersion.isEmpty || microVMStartsOnMac(vmVersion))
+        )
+    }
+
+    /// On macOS the installer installs a Homebrew formula, without sudo.
+    static let sandboxInstaller = "NVIDIA's pinned, sha256-verified installer (it installs the nvidia/openshell Homebrew formula; no sudo)"
+
+    /// The "This machine" line of the Sandbox form (setup.py
+    /// sandbox_wizard_fields): the doctor's checks, or why there are none.
+    static func sandboxMachineLine(_ check: SandboxMachineCheck?, failed: Bool) -> String {
+        if let check { return check.summary.isEmpty ? "checked" : check.summary }
+        return failed ? "not checked: the sandbox doctor did not answer" : "Checking this machine… (defenseclaw sandbox doctor)"
+    }
+
+    /// The Install OpenShell hint for the machine check, as the TUI words it
+    /// for a Mac: what yes does here, or why it would do nothing.
+    static func sandboxInstallHint(_ check: SandboxMachineCheck?, failed: Bool) -> String {
+        guard let check else {
+            return failed ? "Could not check this machine; yes installs OpenShell with \(sandboxInstaller)."
+                : "Install OpenShell with \(sandboxInstaller) if it is missing."
+        }
+        let release = check.release.isEmpty ? "OpenShell" : "OpenShell \(check.release)"
+        if check.openshellNeeded {
+            return "\(check.openshellDetail): yes installs \(release) with \(sandboxInstaller)."
+        }
+        if check.openshellUpgrade {
+            // The consequence leads: the upgrade restarts the shared gateway.
+            return "Yes upgrades in place to \(release) (Homebrew), only while no MicroVM sandbox runs. "
+                + "\(check.openshellDetail). It runs \(sandboxInstaller)."
+        }
+        if !check.attention.isEmpty {
+            return "\(check.openshellDetail); installing OpenShell would change nothing."
+        }
+        return "\(check.openshellDetail); nothing to install."
+    }
+
+    /// setup.py sandbox_wizard_fields "Compute Driver" (macOS): setup's
+    /// MicroVM question defaults to no on a Mac, which --non-interactive
+    /// takes — the docker driver, also for a gateway on vm, which it moves
+    /// (sandboxcli/setup.go, GAP-1704).
+    static let sandboxComputeDriverValue = "docker (Docker Desktop 29.8 or newer)"
+    static func sandboxComputeDriverHint(microvmStarts: Bool, unmanaged: Bool) -> String {
+        let minimum = sandboxMicroVMStartsOnMacMinimum.map(String.init).joined(separator: ".")
+        return (microvmStarts
+            ? "This OpenShell starts MicroVMs on a Mac: run `defenseclaw sandbox setup` and answer yes to its MicroVM question to use them. "
+            : "MicroVMs need OpenShell \(minimum) or later. ")
+            + "This form keeps sandboxes on the docker driver and moves a gateway on the MicroVM driver to it (compute_driver = \"docker\""
+            + (unmanaged ? "; you restart the gateway yourself, the way you started it" : ", which restarts it once")
+            + "; sandboxes made on the MicroVM driver cannot start after the switch). Setup first checks Docker "
+            + "Desktop's Landlock, host networking and file sharing."
     }
 
     private static let skillScanner = WizardDefinition(
@@ -693,24 +994,33 @@ enum TUIWizards {
         ]
     )
 
+    /// config.py GatewayConfig defaults: what a config.yaml without the keys
+    /// runs on (gateway host, WebSocket port, sidecar REST API port).
+    static let gatewayRuntimeDefaults = (host: "127.0.0.1", port: "18789", apiPort: "18970")
+    /// config.py _merge_guardrail defaults for keys config.yaml leaves out.
+    static let guardrailRuntimeDefaults = (
+        mode: "observe", scannerMode: "both", port: "4000", detectionStrategy: "regex_judge"
+    )
+
     private static let gateway = WizardDefinition(
         id: "gateway", title: "Gateway", icon: "network",
         blurb: "Configure gateway host, ports, TLS posture, and authentication.",
         baseArgs: ["setup", "gateway"],
-        commandBuilder: gatewayCommands,
         secretInputField: "token",
-        liveDefaults: { raw in
-            var out: [String: String] = [:]
-            if let host = raw["gateway.host"]?.string { out["host"] = host }
-            if let port = raw["gateway.port"]?.int { out["port"] = String(port) }
-            if let api = raw["gateway.api_port"]?.int { out["api-port"] = String(api) }
-            return out
-        },
+        validation: gatewayValidation,
+        liveDefaults: gatewayLiveDefaults,
+        baselineCommandBuilder: gatewayCommands,
         fields: [
             WizardField(key: "remote", label: "Remote mode", kind: .flagOnly, defaultValue: "no"),
-            WizardField(key: "host", label: "Host", kind: .text(placeholder: "localhost"), defaultValue: "localhost"),
-            WizardField(key: "port", label: "WebSocket port", kind: .text(placeholder: "9090"), defaultValue: "9090"),
-            WizardField(key: "api-port", label: "REST API port", kind: .text(placeholder: "9099"), defaultValue: "9099"),
+            // Host and ports open on the configured gateway and are sent
+            // only when changed (setup.py wizard_form_defs, GAP-1473).
+            WizardField(key: "host", label: "Host", kind: .text(placeholder: gatewayRuntimeDefaults.host),
+                        defaultValue: gatewayRuntimeDefaults.host, help: "Address of the gateway to connect to."),
+            WizardField(key: "port", label: "WebSocket port", kind: .text(placeholder: gatewayRuntimeDefaults.port),
+                        defaultValue: gatewayRuntimeDefaults.port, help: "The gateway's WebSocket port."),
+            WizardField(key: "api-port", label: "REST API port", kind: .text(placeholder: gatewayRuntimeDefaults.apiPort),
+                        defaultValue: gatewayRuntimeDefaults.apiPort,
+                        help: "The gateway's REST API port, which hooks and this app call."),
             WizardField(key: "token", label: "Auth token", kind: .secure(placeholder: "Stored via hidden stdin, never argv"),
                         help: "When supplied, the token is persisted with `keys set OPENCLAW_GATEWAY_TOKEN` through stdin."),
             WizardField(key: "ssm-param", label: "SSM parameter", kind: .text(placeholder: "optional parameter")),
@@ -720,57 +1030,497 @@ enum TUIWizards {
         ]
     )
 
+    /// tui/panels/setup.py wizard_form_defs (GATEWAY, GAP-1473): the form
+    /// starts from the configured gateway — gateway.host / gateway.port /
+    /// gateway.api_port, or the loader default where config.yaml omits the
+    /// key — never from a fixed localhost / 9090 / 9099. A port of 0 is unset
+    /// (_cfg_port).
+    static func gatewayLiveDefaults(_ raw: YAMLNode) -> [String: String] {
+        var out = [
+            "host": gatewayRuntimeDefaults.host,
+            "port": gatewayRuntimeDefaults.port,
+            "api-port": gatewayRuntimeDefaults.apiPort,
+        ]
+        if let host = raw["gateway.host"]?.string?.trimmingCharacters(in: .whitespaces), !host.isEmpty {
+            out["host"] = host
+        }
+        for (field, path) in [("port", "gateway.port"), ("api-port", "gateway.api_port")] {
+            guard let configured = raw[path]?.string?.trimmingCharacters(in: .whitespaces), !configured.isEmpty else { continue }
+            if configured != "0" { out[field] = configured }
+        }
+        return out
+    }
+
+    static func gatewayValidation(_ v: [String: String]) -> String? {
+        for (key, label) in [("port", "WebSocket port"), ("api-port", "REST API port")] {
+            let text = value(v, key)
+            if !text.isEmpty, Int(text).map({ (1...65535).contains($0) }) != true {
+                return "\(label) must be a port between 1 and 65535."
+            }
+        }
+        return nil
+    }
+
+    // MARK: Guardrail wizard (tui/panels/setup.py _guardrail_wizard_fields_for)
+
+    static let guardrailScopeConnector = "selected-connector"
+    static let guardrailScopeGlobal = "global-all-active"
+    static let guardrailRulePacks = ["default", "strict", "permissive"]
+    /// The detection strategies that turn the LLM judge on.
+    static let guardrailJudgeStrategies = ["regex_judge", "judge_first"]
+    /// cli_choices.REGIONAL_PROVIDERS plus "custom": the providers whose form
+    /// shows the TLS group (setup.py _provider_regional_or_custom).
+    static let regionalOrCustomProviders = ["bedrock", "vertex_ai", "azure", "custom"]
+    /// cli_choices.BEDROCK_AUTH_MODES / VERTEX_AUTH_MODES / AZURE_AUTH_MODES.
+    static let bedrockAuthModes = ["api_key", "iam_credentials", "profile", "instance_role"]
+    static let vertexAuthModes = ["service_account", "adc", "workload_identity"]
+    static let azureAuthModes = ["api_key", "managed_identity"]
+    /// cli_choices.GUARDRAIL_JUDGE_INHERIT_PATHS (`setup guardrail --inherit-from`).
+    static let guardrailJudgeInheritPaths = ["", "guardrail", "scanners.skill", "scanners.mcp", "scanners.plugin"]
+    static let hiltSeverities = ["HIGH", "MEDIUM", "LOW", "CRITICAL"]
+
+    /// The TUI Guardrail form. Scope decides what a Run may touch:
+    /// selected-connector changes one connector's policy (mode, rule pack,
+    /// block message, approval), global-all-active the settings every active
+    /// connector shares. Every field opens on the configured value and is
+    /// sent only when changed, so an untouched Run rewrites nothing.
     private static let guardrail = WizardDefinition(
         id: "guardrail", title: "Guardrail", icon: "shield.checkered",
-        blurb: "Configure guardrail mode, scanners, detection strategy, and judge.",
-        baseArgs: ["setup", "guardrail"], appendNonInteractive: true,
+        blurb: "Configure guardrail mode, scanners, detection strategy, judge, and human approval — for one connector or for every active connector.",
+        baseArgs: ["setup", "guardrail"], // unused — the builder supplies the full argv
         validation: guardrailValidation,
         liveDefaults: guardrailLiveDefaults,
-        fields: [
-            WizardField(key: "connector", label: "Connector", kind: .choice(options: [""] + connectors),
-                        help: "Choose a connector. Multi-connector installs start blank to avoid targeting the wrong peer."),
-            WizardField(key: "mode", label: "Mode", kind: .choice(options: ["observe", "action"]), defaultValue: "observe"),
-            WizardField(key: "scanner-mode", label: "Scanner mode", kind: .choice(options: ["local", "remote", "both"]), defaultValue: "local"),
-            WizardField(key: "detection-strategy", label: "Detection strategy", kind: .choice(options: ["regex_only", "regex_judge", "judge_first"]), defaultValue: "regex_only"),
-            WizardField(key: "rule-pack", label: "Rule pack", kind: .choice(options: ["default", "strict", "permissive"]), defaultValue: "default"),
-            WizardField(key: "judge-model", label: "Judge model", kind: .text(placeholder: "provider/model"), visibleWhen: (key: "detection-strategy", equals: ["regex_judge", "judge_first"])),
-            WizardField(key: "block-message", label: "Block message", kind: .text(placeholder: "optional message")),
-        ]
+        baselineCommandBuilder: guardrailCommands,
+        dependentDefaults: (drivers: ["scope", "connector"], seed: guardrailConnectorSeed),
+        derivedValues: guardrailDerivedValues,
+        fields: guardrailFields
     )
+
+    static let guardrailFields: [WizardField] = {
+        typealias Rule = (key: String, equals: [String])
+        let global: Rule = (key: "scope", equals: [guardrailScopeGlobal])
+        let judge: Rule = (key: "judge-group", equals: ["yes"])
+        let bedrock: Rule = (key: "judge-provider", equals: ["bedrock"])
+        let vertex: Rule = (key: "judge-provider", equals: ["vertex_ai", "vertex"])
+        let azure: Rule = (key: "judge-provider", equals: ["azure"])
+        let tls: Rule = (key: "judge-provider", equals: regionalOrCustomProviders)
+        // Runtime 1.0.x options: hidden on an older or unknown runtime.
+        func text(_ key: String, _ label: String, _ placeholder: String = "optional", when: Rule? = nil,
+                  when2: Rule? = nil, when3: Rule? = nil, help: String = "") -> WizardField {
+            WizardField(key: key, label: label, kind: .text(placeholder: placeholder), visibleWhen: when,
+                        visibleWhen2: when2, visibleWhen3: when3, help: help, minimumRuntimeMajor: 1)
+        }
+        return [
+            WizardField(key: "scope", label: "Scope", kind: .choice(options: [guardrailScopeConnector, guardrailScopeGlobal]),
+                        defaultValue: guardrailScopeGlobal,
+                        help: "Change one connector's policy, or the settings shared by every protected agent."),
+            WizardField(key: "connector", label: "Connector", kind: .choice(options: [""] + connectors),
+                        visibleWhen: (key: "connector-target", equals: ["yes"]),
+                        help: "The connector whose policy this changes (on a first setup, also the one set up)."),
+            WizardField(key: "mode", label: "Mode", kind: .choice(options: ["observe", "action"]),
+                        defaultValue: guardrailRuntimeDefaults.mode,
+                        help: "observe only logs what the policy would block; action blocks it."),
+            WizardField(key: "scanner-mode", label: "Scanner mode", kind: .choice(options: ["local", "remote", "both"]),
+                        defaultValue: guardrailRuntimeDefaults.scannerMode, visibleWhen: global,
+                        help: "Where scans run: on this machine, in the Cisco AI Defense cloud, or both."),
+            WizardField(key: "port", label: "Proxy port", kind: .text(placeholder: guardrailRuntimeDefaults.port),
+                        defaultValue: guardrailRuntimeDefaults.port, visibleWhen: global,
+                        help: "The guardrail proxy port.", minimumRuntimeMajor: 1),
+            WizardField(key: "detection-strategy", label: "Detection strategy",
+                        kind: .choice(options: ["regex_only", "regex_judge", "judge_first"]), defaultValue: "regex_only",
+                        visibleWhen: global,
+                        help: "Rule/regex scanning is the baseline; regex_judge and judge_first turn the LLM judge on."),
+            WizardField(key: "rule-pack", label: "Rule pack", kind: .choice(options: guardrailRulePacks), defaultValue: "default",
+                        help: "A custom pack stays as it is unless you pick a preset; register custom packs with `defenseclaw guardrail use-pack`."),
+            WizardField(key: "block-message", label: "Block message", kind: .text(placeholder: "optional message"),
+                        help: "Custom message for the selected connector, or every connector in global scope."),
+
+            // LLM Judge (global scope, a judge strategy).
+            WizardField(key: "judge-provider", label: "Judge provider", kind: .choice(options: llmProviders),
+                        defaultValue: "bedrock", visibleWhen: judge,
+                        help: "Sent with the model as --judge-model provider/model."),
+            WizardField(key: "judge-model", label: "Judge model", kind: .text(placeholder: "model id"), visibleWhen: judge),
+            text("judge-api-key-env", "Judge API key env", "env var NAME", when: judge,
+                 help: "Env var NAME holding the judge's API key; store the value with Setup > Credentials."),
+            text("judge-api-base", "Judge API base URL", "optional endpoint", when: judge),
+            text("judge-instance-name", "Judge instance name", when: judge,
+                 help: "Custom-provider instance for the judge (optional)."),
+            WizardField(key: "llm-role", label: "LLM role", kind: .choice(options: ["judge_only", "judge_and_agent"]),
+                        defaultValue: "judge_only", visibleWhen: judge,
+                        help: "judge_only: hook connectors; judge_and_agent: proxy connectors.", minimumRuntimeMajor: 1),
+            WizardField(key: "inherit-from", label: "Inherit from", kind: .choice(options: guardrailJudgeInheritPaths),
+                        visibleWhen: judge, help: "Copy a sibling LLM block onto the judge before flags (optional).",
+                        minimumRuntimeMajor: 1),
+
+            WizardField(key: "judge-bedrock-region", label: "Judge AWS region", kind: .text(placeholder: "us-east-1"),
+                        visibleWhen: judge, visibleWhen2: bedrock, minimumRuntimeMajor: 1),
+            WizardField(key: "judge-bedrock-auth-mode", label: "Judge Bedrock auth", kind: .choice(options: bedrockAuthModes),
+                        defaultValue: "api_key", visibleWhen: judge, visibleWhen2: bedrock, minimumRuntimeMajor: 1),
+            text("judge-bedrock-access-key-env", "Judge AWS access-key env", "AWS_ACCESS_KEY_ID", when: judge, when2: bedrock,
+                 when3: (key: "judge-bedrock-auth-mode", equals: ["iam_credentials"])),
+            text("judge-bedrock-secret-key-env", "Judge AWS secret-key env", "AWS_SECRET_ACCESS_KEY", when: judge, when2: bedrock,
+                 when3: (key: "judge-bedrock-auth-mode", equals: ["iam_credentials"])),
+            text("judge-bedrock-session-token-env", "Judge AWS session-token env", "AWS_SESSION_TOKEN", when: judge, when2: bedrock,
+                 when3: (key: "judge-bedrock-auth-mode", equals: ["iam_credentials"])),
+            text("judge-bedrock-profile-name", "Judge AWS profile name", "default", when: judge, when2: bedrock,
+                 when3: (key: "judge-bedrock-auth-mode", equals: ["profile"])),
+            text("judge-bedrock-inference-profile", "Judge inference profile", "us.", when: judge, when2: bedrock),
+            text("judge-bedrock-deployment", "Judge Bedrock aliases", "alias=model-id,fast=model-id", when: judge, when2: bedrock,
+                 help: "alias=model-id pairs, comma-separated."),
+
+            text("judge-vertex-project-id", "Judge Vertex project ID", "gcp-project", when: judge, when2: vertex),
+            text("judge-vertex-region", "Judge Vertex region", "us-central1", when: judge, when2: vertex),
+            WizardField(key: "judge-vertex-auth-mode", label: "Judge Vertex auth", kind: .choice(options: [""] + vertexAuthModes),
+                        visibleWhen: judge, visibleWhen2: vertex, minimumRuntimeMajor: 1),
+            text("judge-vertex-service-account-json-env", "Judge service-account JSON env", "GOOGLE_APPLICATION_CREDENTIALS",
+                 when: judge, when2: vertex),
+
+            text("judge-azure-endpoint", "Judge Azure endpoint", "https://name.openai.azure.com", when: judge, when2: azure),
+            text("judge-azure-api-version", "Judge Azure API version", "2024-10-21", when: judge, when2: azure),
+            WizardField(key: "judge-azure-auth-mode", label: "Judge Azure auth", kind: .choice(options: [""] + azureAuthModes),
+                        visibleWhen: judge, visibleWhen2: azure, minimumRuntimeMajor: 1),
+            text("judge-azure-deployment-alias", "Judge Azure deployment aliases", "model=deployment", when: judge, when2: azure,
+                 help: "model=deployment pairs, comma-separated."),
+
+            text("judge-tls-ca-cert-file", "Judge TLS CA cert file", "/path/to/ca.pem", when: judge, when2: tls,
+                 help: "PEM CA bundle for self-signed judge endpoints."),
+            WizardField(key: "judge-insecure-skip-verify", label: "Disable judge TLS verification", kind: .flagOnly,
+                        defaultValue: "no", visibleWhen: judge, visibleWhen2: tls,
+                        help: "Lab use only.", minimumRuntimeMajor: 1),
+
+            WizardField(key: "human-approval", label: "Human approval", kind: .bool, defaultValue: "no",
+                        help: "Ask before risky tool calls (HITL), for the selected connector or globally.",
+                        minimumRuntimeMajor: 1),
+            WizardField(key: "hilt-min-severity", label: "Approval minimum severity", kind: .choice(options: hiltSeverities),
+                        defaultValue: "HIGH", help: "Lowest finding severity that asks for approval.", minimumRuntimeMajor: 1),
+            WizardField(key: "restart", label: "Restart after", kind: .bool, defaultValue: "yes",
+                        help: _restartHelp, minimumRuntimeMajor: 1),
+            WizardField(key: "disable", label: "Disable the guardrail instead", kind: .flagOnly, defaultValue: "no",
+                        help: "Runs `guardrail disable`: for the selected connector only (its peers stay on), or in global scope for every active connector.",
+                        minimumRuntimeMajor: 1),
+        ]
+    }()
+
+    private static let _restartHelp = "Restart the gateway so the change takes effect now."
+
+    /// The scope a form value names; a form without one is the field's
+    /// default (global), which a single-connector install opens on.
+    static func guardrailScope(_ v: [String: String]) -> String {
+        value(v, "scope") == guardrailScopeConnector ? guardrailScopeConnector : guardrailScopeGlobal
+    }
+
+    /// The active roster the form opened with (guardrailLiveDefaults).
+    static func guardrailActiveConnectors(_ v: [String: String]) -> [String] {
+        csvValues(v, "active-connectors")
+    }
+
+    /// Visibility drivers the field rules cannot express: the Connector row
+    /// shows in connector scope, or in global scope on a single-connector
+    /// install (setup.py connector_or_bootstrap_target); the judge group in
+    /// global scope with a judge strategy (j_strategy).
+    static func guardrailDerivedValues(_ v: [String: String]) -> [String: String] {
+        let global = guardrailScope(v) == guardrailScopeGlobal
+        let multi = guardrailActiveConnectors(v).count > 1
+        return [
+            "connector-target": (!global || !multi) ? "yes" : "no",
+            "judge-group": global && guardrailJudgeStrategies.contains(value(v, "detection-strategy")) ? "yes" : "no",
+        ]
+    }
+
+    /// The choices a form row offers for the current values. setup.py
+    /// _guardrail_connector_choices: a populated multi-connector roster is
+    /// authoritative, so a Guardrail form may only target its active
+    /// members; a fresh or single-connector install keeps the full catalog.
+    static func choiceOptions(wizardID: String, fieldKey: String, options: [String], values: [String: String]) -> [String] {
+        guard wizardID == "guardrail", fieldKey == "connector" else { return options }
+        let active = guardrailActiveConnectors(values)
+        guard active.count > 1 else { return options }
+        return options.filter { $0.isEmpty || active.contains($0) }
+    }
+
+    /// connector_paths.normalize: trimmed, lowercased, claude-code aliases folded.
+    static func normalizedConnector(_ name: String?) -> String {
+        let text = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["claude-code", "claude_code"].contains(text) ? "claudecode" : text
+    }
+
+    /// setup.py _active_connector_names_for_setup over config.yaml: the
+    /// guardrail.connectors roster (normalized, sorted), else the single
+    /// configured connector, else none.
+    static func activeConnectorNames(_ raw: YAMLNode) -> [String] {
+        let roster = Set((raw["guardrail.connectors"]?.mapping ?? [:]).keys.map(normalizedConnector).filter { !$0.isEmpty })
+        if !roster.isEmpty { return roster.sorted() }
+        let single = normalizedConnector(raw["guardrail.connector"]?.string ?? raw["claw.mode"]?.string)
+        return single.isEmpty ? [] : [single]
+    }
+
+    /// guardrail.connectors.<connector>, matched as setup.py
+    /// _effective_guardrail_value does (case, "-" and "_" ignored).
+    private static func guardrailConnectorBlock(_ raw: YAMLNode, _ connector: String) -> YAMLNode? {
+        func folded(_ name: String) -> String {
+            name.trimmingCharacters(in: .whitespaces).lowercased()
+                .replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
+        }
+        let wanted = folded(connector)
+        guard !wanted.isEmpty else { return nil }
+        return (raw["guardrail.connectors"]?.mapping ?? [:]).first { folded($0.key) == wanted }?.value
+    }
+
+    /// The connector-scoped fields as the selected scope and connector use
+    /// them now (GuardrailConfig.effective_mode / effective_rule_pack /
+    /// effective_block_message / effective_hilt): the connector's own value
+    /// in connector scope, else the global one. Re-run when Scope or
+    /// Connector changes, so one connector's policy never carries to another.
+    static func guardrailConnectorSeed(_ raw: YAMLNode, _ v: [String: String]) -> [String: String] {
+        let connector = guardrailScope(v) == guardrailScopeConnector ? value(v, "connector") : ""
+        let block = guardrailConnectorBlock(raw, connector)
+        func own(_ key: String) -> String {
+            block?[key]?.string?.trimmingCharacters(in: .whitespaces) ?? ""
+        }
+        func global(_ key: String) -> String {
+            raw["guardrail.\(key)"]?.string?.trimmingCharacters(in: .whitespaces) ?? ""
+        }
+        var out: [String: String] = [:]
+
+        let mode = (own("mode").nonEmpty ?? global("mode")).lowercased()
+        out["mode"] = ["observe", "action"].contains(mode) ? mode : guardrailRuntimeDefaults.mode
+
+        // config_version 9 names the pack; a v8 file carries its folder.
+        var pack = own("rule_pack").nonEmpty ?? global("rule_pack")
+        if pack.isEmpty, let directory = raw["guardrail.rule_pack_dir"]?.string {
+            pack = (directory as NSString).lastPathComponent
+        }
+        if pack.isEmpty {
+            out["rule-pack"] = "default"
+        } else if guardrailRulePacks.contains(pack.lowercased()) {
+            out["rule-pack"] = pack.lowercased()
+        } else {
+            // Shown, never sent: `--rule-pack` takes the presets only.
+            out["rule-pack"] = "custom (\(pack))"
+        }
+
+        out["block-message"] = own("block_message").nonEmpty ?? global("block_message")
+
+        // A connector's hilt block, when present, fully replaces the global one.
+        let hilt = block?["hilt"] ?? raw["guardrail.hilt"]
+        out["human-approval"] = hilt?["enabled"]?.bool == true ? "yes" : "no"
+        out["hilt-min-severity"] = (hilt?["min_severity"]?.string?.trimmingCharacters(in: .whitespaces).uppercased()).flatMap(\.nonEmpty) ?? "HIGH"
+        return out
+    }
+
+    /// The strategy the form opens on (setup.py _guardrail_wizard_fields_for):
+    /// guardrail.detection_strategy, shown as regex_only while no judge model
+    /// is set and the judge is off. Unlike the TUI the form never opens on a
+    /// strategy other than the configured one, so an untouched Run sends none.
+    static func guardrailStrategySeed(_ raw: YAMLNode) -> String {
+        var strategy = raw["guardrail.detection_strategy"]?.string?.trimmingCharacters(in: .whitespaces).lowercased()
+            ?? guardrailRuntimeDefaults.detectionStrategy
+        let judgeModel = raw["guardrail.judge.llm.model"]?.string ?? raw["guardrail.judge.model"]?.string ?? ""
+        if judgeModel.isEmpty, guardrailJudgeStrategies.contains(strategy), raw["guardrail.judge.enabled"]?.bool != true {
+            strategy = "regex_only"
+        }
+        return strategy
+    }
 
     static func guardrailLiveDefaults(_ raw: YAMLNode) -> [String: String] {
         // Prefill from live config so an apply with untouched fields never
         // silently downgrades posture or targets the wrong connector.
         var out: [String: String] = [:]
-        let connectorOverrides = raw["guardrail.connectors"]?.mapping ?? [:]
-        if connectorOverrides.count > 1 {
-            out["connector"] = ""
-        } else if connectorOverrides.count == 1,
-                  let onlyConnector = connectorOverrides.keys.first,
-                  connectors.contains(onlyConnector) {
-            out["connector"] = onlyConnector
-        } else if let connector = raw["guardrail.connector"]?.string ?? raw["claw.mode"]?.string,
-                  connectors.contains(connector) {
-            out["connector"] = connector
+        let active = activeConnectorNames(raw)
+        out["active-connectors"] = active.joined(separator: ",")
+        // _guardrail_default_scope: a selected-connector form only when a
+        // real fleet exists.
+        out["scope"] = active.count > 1 ? guardrailScopeConnector : guardrailScopeGlobal
+
+        let roster = Set((raw["guardrail.connectors"]?.mapping ?? [:]).keys.map(normalizedConnector).filter { !$0.isEmpty })
+        var connector = ""
+        if roster.count > 1 {
+            connector = "" // multi-connector installs start blank: the target stays explicit
+        } else if let only = roster.first, connectors.contains(only) {
+            connector = only
+        } else {
+            let configured = normalizedConnector(raw["guardrail.connector"]?.string ?? raw["claw.mode"]?.string)
+            if connectors.contains(configured) { connector = configured }
         }
-        if let mode = raw["guardrail.mode"]?.string { out["mode"] = mode }
-        if let scanner = raw["guardrail.scanner_mode"]?.string { out["scanner-mode"] = scanner }
-        if let strategy = raw["guardrail.detection_strategy"]?.string { out["detection-strategy"] = strategy }
-        // config_version 9 names the pack; a v8 file carries its folder.
-        var packName = raw["guardrail.rule_pack"]?.string ?? ""
-        if packName.isEmpty, let packDir = raw["guardrail.rule_pack_dir"]?.string {
-            packName = (packDir as NSString).lastPathComponent
+        out["connector"] = connector
+
+        out["scanner-mode"] = configuredScannerMode(raw)
+        if let port = raw["guardrail.port"]?.string?.trimmingCharacters(in: .whitespaces), !port.isEmpty, port != "0" {
+            out["port"] = port
+        } else {
+            out["port"] = guardrailRuntimeDefaults.port
         }
-        if ["default", "strict", "permissive"].contains(packName) { out["rule-pack"] = packName }
-        if let message = raw["guardrail.block_message"]?.string { out["block-message"] = message }
-        if let judge = raw["guardrail.judge.model"]?.string { out["judge-model"] = judge }
+        out["detection-strategy"] = guardrailStrategySeed(raw)
+
+        // Judge: guardrail.judge.llm.model, else the legacy guardrail.judge.model,
+        // else the unified llm block (what the judge inherits).
+        var provider = "bedrock"
+        var model = ""
+        if let judge = (raw["guardrail.judge.llm.model"]?.string ?? raw["guardrail.judge.model"]?.string)?.trimmingCharacters(in: .whitespaces),
+           !judge.isEmpty {
+            if let slash = judge.firstIndex(of: "/") {
+                provider = String(judge[..<slash])
+                model = String(judge[judge.index(after: slash)...])
+            } else {
+                model = judge
+                provider = raw["guardrail.judge.llm.provider"]?.string ?? provider
+            }
+        } else if let unified = raw["llm.model"]?.string {
+            model = unified
+            provider = raw["llm.provider"]?.string ?? provider
+        }
+        out["judge-provider"] = provider
+        out["judge-model"] = model
+        out["judge-api-key-env"] = raw["guardrail.judge.llm.api_key_env"]?.string ?? raw["guardrail.judge.api_key_env"]?.string
+            ?? raw["llm.api_key_env"]?.string ?? ""
+        out["judge-api-base"] = raw["guardrail.judge.llm.base_url"]?.string ?? raw["guardrail.judge.api_base"]?.string
+            ?? raw["llm.base_url"]?.string ?? ""
+        out["judge-bedrock-region"] = raw["guardrail.judge.llm.bedrock.region"]?.string ?? ""
+        if let auth = raw["guardrail.judge.llm.bedrock.auth_mode"]?.string?.lowercased(), bedrockAuthModes.contains(auth) {
+            out["judge-bedrock-auth-mode"] = auth
+        }
+        // guardrail.judge.hook_connectors: empty or "*" is the gate a named
+        // connector would narrow (setup.py _build_guardrail_setup_args).
+        var gate: [String] = []
+        if case .sequence(let items)? = raw["guardrail.judge.hook_connectors"] {
+            gate = items.compactMap { $0.string?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        out["judge-hook-gate"] = gate.isEmpty || gate == ["*"] ? "open" : "listed"
+
+        out.merge(guardrailConnectorSeed(raw, out)) { _, seeded in seeded }
         return out
     }
 
-    static func guardrailValidation(_ values: [String: String]) -> String? {
-        value(values, "connector").isEmpty
-            ? "Choose the connector whose guardrail settings should be updated."
-            : nil
+    /// setup.py _build_guardrail_setup_args. Connector scope is an allow-list
+    /// (--connector, --mode, --rule-pack, --block-message, approval,
+    /// --restart): the scanner, port, strategy and judge flags of the global
+    /// form can never ride along. Global scope names no connector on a
+    /// multi-connector install, so its all-active effect is explicit. A field
+    /// left at the value it opened on emits nothing (`setup guardrail` keeps
+    /// every omitted setting).
+    static func guardrailCommands(_ v: [String: String], _ opened: [String: String]) -> [[String]] {
+        let resolved = v.merging(guardrailDerivedValues(v)) { _, computed in computed }
+        let shown = Set(guardrailFields.filter { isVisible($0, values: resolved) }.map(\.key))
+        let connectorScope = guardrailScope(v) == guardrailScopeConnector
+        let selected = shown.contains("connector") ? normalizedConnector(value(v, "connector")) : ""
+        let connector = connectors.contains(selected) ? selected : "" // static allowlist before argv
+        let restartOff = value(v, "restart", "yes") == "no"
+
+        if shown.contains("disable"), yes(v, "disable") {
+            var args = ["guardrail", "disable", "--yes"]
+            if connectorScope, !connector.isEmpty { args += ["--connector", connector] }
+            if restartOff { args.append("--no-restart") }
+            return [args]
+        }
+
+        func openedValue(_ key: String) -> String {
+            if let text = opened[key] { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            return guardrailFields.first { $0.key == key }?.defaultValue ?? ""
+        }
+        /// The field's value when it shows and differs from what it opened on.
+        func changed(_ key: String) -> String? {
+            guard shown.contains(key) else { return nil }
+            let current = value(v, key)
+            return current == openedValue(key) ? nil : current
+        }
+        func set(_ key: String) -> String? {
+            guard shown.contains(key) else { return nil }
+            return value(v, key).nonEmpty
+        }
+
+        var args = ["setup", "guardrail", "--non-interactive"]
+        if !connector.isEmpty { args += ["--connector", connector] }
+        if let mode = changed("mode"), !mode.isEmpty { args += ["--mode", mode] }
+        if let scanner = changed("scanner-mode"), !scanner.isEmpty { args += ["--scanner-mode", scanner] }
+        if let port = changed("port"), !port.isEmpty { args += ["--port", port] }
+        var strategy = ""
+        if let picked = changed("detection-strategy"), !picked.isEmpty {
+            strategy = picked
+            args += ["--detection-strategy", picked]
+        }
+        if let pack = changed("rule-pack"), guardrailRulePacks.contains(pack) { args += ["--rule-pack", pack] }
+        // An emptied message is sent too: it restores the default text.
+        if let message = changed("block-message") { args += ["--block-message", message] }
+
+        for key in ["judge-api-key-env", "judge-api-base"] {
+            if let text = changed(key), !text.isEmpty { args += ["--\(key)", text] }
+        }
+        if let instance = set("judge-instance-name") { args += ["--judge-instance-name", instance] }
+        if let role = changed("llm-role"), !role.isEmpty { args += ["--llm-role", role] }
+        if let source = set("inherit-from") { args += ["--inherit-from", source] }
+        for key in ["judge-bedrock-region", "judge-bedrock-auth-mode"] {
+            if let text = changed(key), !text.isEmpty { args += ["--\(key)", text] }
+        }
+        for key in ["judge-bedrock-access-key-env", "judge-bedrock-secret-key-env", "judge-bedrock-session-token-env",
+                    "judge-bedrock-profile-name", "judge-bedrock-inference-profile"] {
+            if let text = set(key) { args += ["--\(key)", text] }
+        }
+        if shown.contains("judge-bedrock-deployment") {
+            appendCSV(v, "judge-bedrock-deployment", flag: "--judge-bedrock-deployment", to: &args)
+        }
+        for key in ["judge-vertex-project-id", "judge-vertex-region", "judge-vertex-auth-mode",
+                    "judge-vertex-service-account-json-env", "judge-azure-endpoint", "judge-azure-api-version",
+                    "judge-azure-auth-mode"] {
+            if let text = set(key) { args += ["--\(key)", text] }
+        }
+        if shown.contains("judge-azure-deployment-alias") {
+            appendCSV(v, "judge-azure-deployment-alias", flag: "--judge-azure-deployment-alias", to: &args)
+        }
+        if let bundle = set("judge-tls-ca-cert-file") { args += ["--judge-tls-ca-cert-file", bundle] }
+        if shown.contains("judge-insecure-skip-verify"), yes(v, "judge-insecure-skip-verify") {
+            args.append("--judge-insecure-skip-verify")
+        }
+
+        // --human-approval is tri-state on the CLI (unset keeps the saved
+        // policy), so the explicit form is sent only for a changed toggle.
+        if let approval = changed("human-approval") {
+            args.append(approval == "yes" ? "--human-approval" : "--no-human-approval")
+        }
+        if let severity = changed("hilt-min-severity"), !severity.isEmpty { args += ["--hilt-min-severity", severity] }
+        if shown.contains("restart"), restartOff { args.append("--no-restart") }
+
+        // Provider and model travel as one --judge-model provider/model.
+        var judgeModelSent = false
+        if shown.contains("judge-model") {
+            let provider = value(v, "judge-provider")
+            let model = value(v, "judge-model")
+            if provider != openedValue("judge-provider") || model != openedValue("judge-model"), !model.isEmpty {
+                args += ["--judge-model", provider.isEmpty ? model : "\(provider)/\(model)"]
+                judgeModelSent = true
+            }
+        }
+        // On a one-connector install the global scope still names the
+        // connector, and a named connector alone gets the judge. Global means
+        // every active connector, including ones added later, so say so —
+        // unless the operator already listed the judge's connectors.
+        if !connectorScope, !connector.isEmpty,
+           guardrailJudgeStrategies.contains(strategy) || judgeModelSent,
+           value(v, "judge-hook-gate", "open") == "open" {
+            args += ["--judge-hook-connectors", "all"]
+        }
+        return [args]
+    }
+
+    static func guardrailValidation(_ v: [String: String]) -> String? {
+        let resolved = v.merging(guardrailDerivedValues(v)) { _, computed in computed }
+        if resolved["connector-target"] == "yes" {
+            let connector = normalizedConnector(value(v, "connector"))
+            if connector.isEmpty { return "Choose the connector whose guardrail settings should be updated." }
+            guard connectors.contains(connector) else { return "Unsupported connector: \(connector)." }
+            // setup.py _guardrail_connector_selection_error: a populated
+            // multi-connector roster is authoritative.
+            let active = guardrailActiveConnectors(v)
+            if guardrailScope(v) == guardrailScopeConnector, active.count > 1, !active.contains(connector) {
+                return "Connector \(connector) is not active. Active connectors: \(active.joined(separator: ", "))."
+            }
+        }
+        if guardrailScope(v) == guardrailScopeGlobal {
+            let port = value(v, "port")
+            if !port.isEmpty, Int(port).map({ (1...65535).contains($0) }) != true {
+                return "Proxy port must be a port between 1 and 65535."
+            }
+        }
+        return nil
     }
 
     private static let splunk = WizardDefinition(
@@ -797,28 +1547,67 @@ enum TUIWizards {
             }
             return environment
         },
-        validation: { v in
-            if value(v, "mode", "splunk-o11y") == "local-docker", !yes(v, "accept-splunk-license") {
-                return "Local Docker mode requires accepting the Splunk license."
-            }
-            return nil
-        },
+        validation: splunkValidation,
         fields: [
-            WizardField(key: "mode", label: "Pipeline", kind: .choice(options: ["splunk-o11y", "local-docker", "enterprise"]), defaultValue: "splunk-o11y"),
-            WizardField(key: "realm", label: "O11y realm", kind: .text(placeholder: "us1"), visibleWhen: (key: "mode", equals: ["splunk-o11y"])),
-            WizardField(key: "access-token", label: "Access token", kind: .secure(placeholder: "O11y token"), visibleWhen: (key: "mode", equals: ["splunk-o11y"])),
-            WizardField(key: "hec-endpoint", label: "HEC endpoint", kind: .text(placeholder: "https://host:8088"), visibleWhen: (key: "mode", equals: ["enterprise"])),
-            WizardField(key: "hec-token", label: "HEC token", kind: .secure(placeholder: "HEC token"), visibleWhen: (key: "mode", equals: ["enterprise"])),
+            WizardField(key: "mode", label: "Pipeline", kind: .choice(options: ["splunk-o11y", "local-docker", "enterprise", "custom"]),
+                        defaultValue: "splunk-o11y",
+                        help: "custom: choose any combination of the three pipelines below.",
+                        legacyKind: .choice(options: ["splunk-o11y", "local-docker", "enterprise"])),
+            WizardField(key: "enable-o11y", label: "Enable O11y", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["custom"])),
+            WizardField(key: "enable-logs", label: "Enable local logs (Docker)", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["custom"])),
+            WizardField(key: "enable-enterprise", label: "Enable Enterprise HEC", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["custom"])),
+            WizardField(key: "realm", label: "O11y realm", kind: .text(placeholder: "us1"), visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"])),
+            WizardField(key: "access-token", label: "Access token", kind: .secure(placeholder: "O11y token"), visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"])),
+            WizardField(key: "app-name", label: "App name", kind: .text(placeholder: "defenseclaw"),
+                        visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"]),
+                        help: "OTEL service name; blank keeps defenseclaw.", minimumRuntimeMajor: 1),
+            WizardField(key: "hec-endpoint", label: "HEC endpoint", kind: .text(placeholder: "https://host:8088"), visibleWhen: (key: "mode", equals: ["enterprise", "custom"])),
+            WizardField(key: "hec-token", label: "HEC token", kind: .secure(placeholder: "HEC token"), visibleWhen: (key: "mode", equals: ["enterprise", "custom"])),
             // 1.0.7 probes the HEC endpoint before saving and saves nothing
             // when the probe fails (exit 1); --skip-test saves without it.
-            WizardField(key: "skip-test", label: "Skip the live HEC probe", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["enterprise"]),
+            WizardField(key: "skip-test", label: "Skip the live HEC probe", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["enterprise", "custom"]),
                         help: "setup splunk --enterprise probes the HEC endpoint first and saves nothing when the probe fails; --skip-test saves without it."),
-            WizardField(key: "accept-splunk-license", label: "Accept Splunk license", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["local-docker"])),
-            WizardField(key: "traces", label: "Export traces", kind: .bool, defaultValue: "yes"),
-            WizardField(key: "metrics", label: "Export metrics", kind: .bool, defaultValue: "yes"),
-            WizardField(key: "logs-export", label: "Export logs", kind: .bool, defaultValue: "no"),
+            // Blank keeps the pipeline's own default (the local and the
+            // enterprise pipeline differ), so nothing is sent for it.
+            WizardField(key: "index", label: "HEC index", kind: .text(placeholder: "defenseclaw_local (local) / defenseclaw (enterprise)"),
+                        visibleWhen: (key: "mode", equals: ["local-docker", "enterprise", "custom"]), minimumRuntimeMajor: 1),
+            WizardField(key: "source", label: "HEC source", kind: .text(placeholder: "defenseclaw"),
+                        visibleWhen: (key: "mode", equals: ["local-docker", "enterprise", "custom"]), minimumRuntimeMajor: 1),
+            WizardField(key: "sourcetype", label: "HEC sourcetype", kind: .text(placeholder: "defenseclaw:json (local) / _json (enterprise)"),
+                        visibleWhen: (key: "mode", equals: ["local-docker", "enterprise", "custom"]), minimumRuntimeMajor: 1),
+            WizardField(key: "accept-splunk-license", label: "Accept Splunk license", kind: .flagOnly, defaultValue: "no", visibleWhen: (key: "mode", equals: ["local-docker", "custom"])),
+            // O11y signal switches: sent only when changed from the form's
+            // defaults, so an untouched Run keeps the configured export.
+            WizardField(key: "traces", label: "Export traces", kind: .bool, defaultValue: "yes", visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"])),
+            WizardField(key: "metrics", label: "Export metrics", kind: .bool, defaultValue: "yes", visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"])),
+            WizardField(key: "logs-export", label: "Export logs", kind: .bool, defaultValue: "no", visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"])),
+            WizardField(key: "apply-dashboards", label: "Apply dashboards after", kind: .bool, defaultValue: "no",
+                        visibleWhen: (key: "mode", equals: ["splunk-o11y", "custom"]),
+                        help: "Then runs `setup splunk dashboards apply --yes` (Splunk O11y dashboards).", minimumRuntimeMajor: 1),
+            WizardField(key: "disable", label: "Disable the selected pipeline(s) instead", kind: .flagOnly, defaultValue: "no",
+                        help: "Sends --disable for the chosen pipeline(s).", minimumRuntimeMajor: 1),
         ]
     )
+
+    /// The pipelines a Splunk form selects: the Pipeline choice, or in
+    /// custom mode any combination (setup.py splunk_wizard_fields).
+    private static func splunkPipelines(_ v: [String: String]) -> (o11y: Bool, logs: Bool, enterprise: Bool) {
+        switch value(v, "mode", "splunk-o11y") {
+        case "local-docker": (false, true, false)
+        case "enterprise": (false, false, true)
+        case "custom": (yes(v, "enable-o11y"), yes(v, "enable-logs"), yes(v, "enable-enterprise"))
+        default: (true, false, false)
+        }
+    }
+
+    static func splunkValidation(_ v: [String: String]) -> String? {
+        let pipelines = splunkPipelines(v)
+        if !pipelines.o11y, !pipelines.logs, !pipelines.enterprise { return "Choose at least one Splunk pipeline." }
+        if pipelines.logs, !yes(v, "disable"), !yes(v, "accept-splunk-license") {
+            return "Local Docker mode requires accepting the Splunk license."
+        }
+        return nil
+    }
 
     private static let observability = WizardDefinition(
         id: "observability", title: "Observability", icon: "chart.xyaxis.line",
@@ -907,11 +1696,10 @@ enum TUIWizards {
     /// --yes or --restart-gateway bypasses the runtime's additional safeguards.
     private static let sandbox = WizardDefinition(
         id: "sandbox", title: "Sandbox", icon: "cube.transparent",
-        blurb: "Set up OpenShell, build your selected agent images, and check sandbox readiness. "
-            + "Requires running Docker and Homebrew. On Apple silicon, OpenShell uses experimental "
-            + "MicroVMs with their own kernel. Sessions work on a project copy; use "
-            + "`defenseclaw sandbox pull NAME --apply` (or --branch) to bring changes back. Downloads require several GB "
-            + "and may take many minutes. The first session also prepares its MicroVM disk.",
+        blurb: "Set up OpenShell, choose the agents that run sandboxed, build their images, and check sandbox readiness. "
+            + "Needs Docker Desktop 29.8 or newer and Homebrew. On a Mac this form keeps sandboxes on OpenShell's docker "
+            + "driver (in Docker's Linux VM); the Compute Driver note below says what that changes. "
+            + "The first image build downloads about 3 GB and can take many minutes.",
         baseArgs: ["sandbox", "setup"],
         commandBuilder: sandboxCommands,
         validation: sandboxValidation,
@@ -920,44 +1708,70 @@ enum TUIWizards {
             WizardField(key: "action", label: "Action", kind: .choice(options: ["setup", "doctor"]),
                         defaultValue: "setup",
                         help: "setup: the one-time sandbox setup. doctor: only check this machine."),
+        ]
+        // One toggle per harness the Go tree runs (SANDBOX_HARNESS_SPECS);
+        // an organization's allowed_harnesses hides the others.
+        + SandboxHarnessCatalog.specs.map { spec in
+            WizardField(key: "harness-\(spec.name)", label: spec.label, kind: .bool,
+                        defaultValue: SandboxHarnessCatalog.defaults.contains(spec.name) ? "yes" : "no",
+                        visibleWhen: (key: "action", equals: ["setup"]),
+                        visibleWhen2: (key: "allow-harness-\(spec.name)", equals: ["yes"]),
+                        help: "Run `\(spec.command)` in a sandbox (--harness \(spec.name)).")
+        }
+        + [
             // Runtime 1.0.x upgrades an installed OpenShell in place under
             // --install-openshell --non-interactive and restarts the gateway
             // (setup.go offerOpenShellUpgrade); the TUI checks it only when
             // `sandbox doctor` reports OpenShell missing. Opt in here.
             WizardField(key: "install-openshell", label: "Install or upgrade OpenShell", kind: .bool,
                         defaultValue: "no", visibleWhen: (key: "action", equals: ["setup"]),
-                        help: "Check when OpenShell is missing or `sandbox doctor` offers an upgrade: the runtime's "
-                            + "verified installer installs or upgrades supported OpenShell components with Homebrew, "
-                            + "installs e2fsprogs, repairs the MicroVM signature if needed, and restarts the gateway. "
-                            + "Unchecked, setup configures the OpenShell already installed. Runs as your user."),
-            WizardField(key: "harness-claudecode", label: "Claude Code", kind: .bool, defaultValue: "yes",
+                        help: "Your answers here are the consent: setup runs without asking again. Unchecked, setup "
+                            + "configures the OpenShell already installed. Runs as your user."),
+            WizardField(key: "mounts", label: "Mount project folder", kind: .bool, defaultValue: "yes",
                         visibleWhen: (key: "action", equals: ["setup"]),
-                        help: "Run `claude` in a sandbox (--harness claudecode)."),
-            WizardField(key: "harness-codex", label: "Codex", kind: .bool, defaultValue: "yes",
-                        visibleWhen: (key: "action", equals: ["setup"]),
-                        help: "Run `codex` in a sandbox (--harness codex)."),
+                        help: "Allow sandboxes to mount the folder you launch from (enables bind mounts on your local "
+                            + "OpenShell gateway; DefenseClaw mounts only the launch folder and the read-only settings "
+                            + "Claude Code and Codex sandboxes need). Off (--no-mounts): no Claude Code or Codex sandbox "
+                            + "can start, and other harnesses run on a copy. Turning bind mounts on restarts the "
+                            + "OpenShell gateway unless sandboxes are running."),
+            // A Mac gateway no Homebrew service runs takes the setting from
+            // the environment it was started with, which setup does not
+            // change, so it is not asked there.
             WizardField(key: "telemetry-off", label: "OpenShell telemetry off", kind: .bool, defaultValue: "yes",
                         visibleWhen: (key: "action", equals: ["setup"]),
-                        help: "Turn off OpenShell usage telemetry. Runtime 1.0.1 applies this to its Homebrew service; "
-                            + "changing it may restart OpenShell. Turn this off to keep upstream telemetry enabled."),
+                        visibleWhen2: (key: "openshell-unmanaged", equals: ["no"]),
+                        help: "Turn OpenShell's anonymous usage telemetry off (~/.config/openshell/gateway.env, which the "
+                            + "Homebrew service reads). Changing it may restart the OpenShell gateway. Turn this off to "
+                            + "keep upstream telemetry enabled."),
             WizardField(key: "wrappers", label: "Shell wrappers", kind: .bool, defaultValue: "no",
                         visibleWhen: (key: "action", equals: ["setup"]),
-                        help: "Make `claude` and `codex` run sandboxed when you type them "
-                            + "(undo: defenseclaw sandbox disable <harness>)."),
+                        help: "Make the chosen harnesses' commands (`claude`, `codex`, …) run sandboxed when you type them "
+                            + "(a marked block in your shell rc; undo: defenseclaw sandbox disable <harness>)."),
             WizardField(key: "build-images", label: "Build images now", kind: .bool, defaultValue: "yes",
                         visibleWhen: (key: "action", equals: ["setup"]),
                         help: "The first build is about 3 GB. Off: the first run builds them."),
         ]
     )
 
+    /// The harnesses the form sends, in catalog order: on, and allowed by
+    /// the organization (a hidden toggle never reaches argv).
+    static func sandboxSelectedHarnesses(_ v: [String: String]) -> [String] {
+        SandboxHarnessCatalog.specs.map(\.name).filter { name in
+            value(v, "allow-harness-\(name)", "yes") == "yes"
+                && value(v, "harness-\(name)", SandboxHarnessCatalog.defaults.contains(name) ? "yes" : "no") == "yes"
+        }
+    }
+
     static func sandboxCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
         func on(_ key: String, _ fallback: String) -> Bool { value(v, key, fallback) == "yes" }
         if value(v, "action", "setup") == "doctor" { return [["sandbox", "doctor"]] }
         var args = ["sandbox", "setup", "--non-interactive"]
         if on("install-openshell", "no") { args.append("--install-openshell") }
-        let harnesses = ["claudecode", "codex"].filter { on("harness-\($0)", "yes") }
+        let harnesses = sandboxSelectedHarnesses(v)
         for harness in harnesses { args += ["--harness", harness] }
-        if !on("telemetry-off", "yes") { args.append("--upstream-telemetry") }
+        if !on("mounts", "yes") { args.append("--no-mounts") }
+        // Not asked (and never sent) for a gateway setup cannot reconfigure.
+        if value(v, "openshell-unmanaged", "no") != "yes", !on("telemetry-off", "yes") { args.append("--upstream-telemetry") }
         args.append(on("wrappers", "no") ? "--wrappers" : "--no-wrappers")
         // Separate the potentially long build so Activity and progress show
         // which stage failed. WizardSheet stops the sequence on any failure.
@@ -970,20 +1784,38 @@ enum TUIWizards {
         return commands
     }
 
+    /// setup.py missing_required_fields (SANDBOX): setup needs a harness.
     static func sandboxValidation(_ values: [String: String]) -> String? {
         guard value(values, "action", "setup") == "setup" else { return nil }
-        let any = ["claudecode", "codex"].contains { value(values, "harness-\($0)", "yes") == "yes" }
-        return any ? nil : "Choose at least one harness (Claude Code or Codex)."
+        guard sandboxSelectedHarnesses(values).isEmpty else { return nil }
+        let offered = SandboxHarnessCatalog.specs.filter { value(values, "allow-harness-\($0.name)", "yes") == "yes" }
+        if offered.isEmpty { return "No harness may run: blocked by your organization's DefenseClaw policy." }
+        if offered.count <= 2 { return "Choose at least one harness (\(offered.map(\.label).joined(separator: " or ")))." }
+        return "Choose at least one harness (turn one on under Harnesses)."
     }
 
+    /// setup.py sandbox_wizard_fields: the harness toggles open on
+    /// sandbox.harnesses (`openshell.harnesses` in a config_version 9 file),
+    /// else on setup's defaults — the first harness the organization allows
+    /// when it allows neither default. sandbox.admin.allowed_harnesses
+    /// (empty: any) decides which toggles are offered at all.
     static func sandboxLiveDefaults(_ raw: YAMLNode) -> [String: String] {
-        guard case .sequence(let items)? = raw["openshell.harnesses"] else { return [:] }
-        let harnesses = items.compactMap(\.string)
-        guard !harnesses.isEmpty else { return [:] }
-        return [
-            "harness-claudecode": harnesses.contains("claudecode") ? "yes" : "no",
-            "harness-codex": harnesses.contains("codex") ? "yes" : "no",
-        ]
+        func names(_ path: String) -> [String] {
+            guard case .sequence(let items)? = raw.sandboxValue(path) else { return [] }
+            return items.compactMap { $0.string?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        let allowed = names("sandbox.admin.allowed_harnesses")
+        let offered = SandboxHarnessCatalog.names.filter { allowed.isEmpty || allowed.contains($0) }
+        let configured = names("sandbox.harnesses")
+        var defaults = offered.filter(SandboxHarnessCatalog.defaults.contains)
+        if defaults.isEmpty { defaults = Array(offered.prefix(1)) }
+        let selected = configured.isEmpty ? defaults : configured
+        var out = ["openshell-unmanaged": "no"]
+        for name in SandboxHarnessCatalog.names {
+            out["allow-harness-\(name)"] = offered.contains(name) ? "yes" : "no"
+            out["harness-\(name)"] = offered.contains(name) && selected.contains(name) ? "yes" : "no"
+        }
+        return out
     }
 
     private static let registries = WizardDefinition(
@@ -1008,24 +1840,46 @@ enum TUIWizards {
     private static let notificationsRouting = WizardDefinition(
         id: "notification-routing", title: "Notifications Routing", icon: "bell.and.waves.left.and.right",
         blurb: "Route enforced blocks, observe findings, approvals, and source categories.",
-        baseArgs: ["setup", "notifications-set"], commandBuilder: notificationCommands,
-        fields: [
-            routingField("block_enforced", "Enforced blocks"),
-            routingField("block_would_block", "Would-block findings"),
-            routingField("hitl_approval", "HITL approvals"),
-            routingField("sources.hook", "Hook source"),
-            routingField("sources.guardrail", "Guardrail source"),
-            routingField("sources.asset_policy", "Asset policy source"),
-            WizardField(key: "restart", label: "Restart gateway after changes", kind: .bool, defaultValue: "yes"),
+        baseArgs: ["setup", "notifications-set"],
+        liveDefaults: notificationLiveDefaults,
+        baselineCommandBuilder: notificationCommands,
+        fields: notificationSlots.map { slot in
+            WizardField(key: slot.id, label: slot.label, kind: .bool, defaultValue: slot.fallback, help: slot.help)
+        } + [
+            WizardField(key: "restart", label: "Restart gateway after changes", kind: .bool, defaultValue: "yes",
+                        help: "Restart the gateway so the change takes effect now."),
         ]
     )
+
+    /// setup.py NOTIFICATION_ROUTING_SLOTS: (slot id, label, default state).
+    static let notificationSlots: [(id: String, label: String, fallback: String, help: String)] = [
+        ("block_enforced", "Block (enforced)", "yes", "Show a desktop notification when a call is blocked."),
+        ("block_would_block", "Block (would-block / observe)", "no",
+         "Show a desktop notification when observe mode would have blocked a call."),
+        ("hitl_approval", "HITL approval", "yes", "Show a desktop notification when an action waits for your approval."),
+        ("sources.hook", "Source: hooks", "yes", "Notify about verdicts from agent hooks (Claude Code, Codex, …)."),
+        ("sources.guardrail", "Source: guardrail", "yes", "Notify about verdicts from the LLM guardrail."),
+        ("sources.asset_policy", "Source: asset policy", "yes", "Notify when a skill or MCP server is blocked by the allow list."),
+    ]
+
+    /// setup.py notifications_routing_wizard_fields: each toggle shows the
+    /// slot's current state (notifications.<slot>), its default when unset.
+    static func notificationLiveDefaults(_ raw: YAMLNode) -> [String: String] {
+        var out: [String: String] = [:]
+        for slot in notificationSlots {
+            let configured = raw["notifications.\(slot.id)"]?.bool
+            out[slot.id] = configured.map { $0 ? "yes" : "no" } ?? slot.fallback
+        }
+        return out
+    }
 
     private static let aiDiscovery = WizardDefinition(
         id: "ai-discovery", title: "AI Discovery", icon: "sparkle.magnifyingglass",
         blurb: "Enable, disable, and tune AI discovery cadence, scope, and privacy.",
-        baseArgs: ["agent", "discovery"], commandBuilder: aiDiscoveryCommands,
+        baseArgs: ["agent", "discovery"],
         validation: aiDiscoveryValidation,
         liveDefaults: aiDiscoveryLiveDefaults,
+        baselineCommandBuilder: { values, opened in aiDiscoveryCommands(values, false, opened: opened) },
         fields: [
             WizardField(key: "enable", label: "Enable", kind: .bool, defaultValue: "yes"),
             WizardField(key: "mode", label: "Mode", kind: .choice(options: ["passive", "enhanced"]), defaultValue: "enhanced", visibleWhen: (key: "enable", equals: ["yes"])),
@@ -1038,6 +1892,10 @@ enum TUIWizards {
             WizardField(key: "include-package-manifests", label: "Include package manifests", kind: .bool, defaultValue: "yes", visibleWhen: (key: "enable", equals: ["yes"])),
             WizardField(key: "include-env-var-names", label: "Include env var names", kind: .bool, defaultValue: "yes", visibleWhen: (key: "enable", equals: ["yes"])),
             WizardField(key: "include-network-domains", label: "Include network domains", kind: .bool, defaultValue: "yes", visibleWhen: (key: "enable", equals: ["yes"])),
+            WizardField(key: "lookup-model-provenance-online", label: "Online model provenance", kind: .bool, defaultValue: "no",
+                        visibleWhen: (key: "enable", equals: ["yes"]),
+                        help: "Send recovered public model repository IDs to Hugging Face for lineage enrichment. Off by default.",
+                        minimumRuntimeMajor: 1),
             WizardField(key: "allow-workspace-signatures", label: "Honor workspace signatures", kind: .bool, defaultValue: "no", visibleWhen: (key: "enable", equals: ["yes"]), help: "Off by default because workspace-supplied signatures can change discovery results."),
             WizardField(key: "store-raw-local-paths", label: "Store raw local paths", kind: .bool, defaultValue: "no", visibleWhen: (key: "enable", equals: ["yes"])),
             WizardField(key: "restart", label: "Restart gateway", kind: .bool, defaultValue: "yes"),
@@ -1097,16 +1955,16 @@ enum TUIWizards {
         ]
     )
 
-    private static func routingField(_ key: String, _ label: String) -> WizardField {
-        WizardField(key: key, label: label, kind: .choice(options: ["unchanged", "on", "off"]), defaultValue: "unchanged")
-    }
-
     // MARK: Argument builders
 
     private static func credentialCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
         switch value(v, "action", "list") {
         case "check": [["keys", "check"]]
         case "set": [["keys", "set", value(v, "env")]]
+        // setup.py _build_credentials_args: the review step is the
+        // confirmation; the CLI prompt cannot be answered from here.
+        case "remove": isEnvironmentVariableName(value(v, "env")) ? [["keys", "remove", value(v, "env"), "--yes"]] : []
+        case "list-missing": [["keys", "list", "--missing-only"]]
         default: [["keys", "list", "--json"]]
         }
     }
@@ -1126,10 +1984,45 @@ enum TUIWizards {
         append(v, "base-url", flag: "--base-url", to: &args)
         append(v, "timeout", flag: "--timeout", to: &args)
         append(v, "max-retries", flag: "--max-retries", to: &args)
-        if value(v, "provider") == "bedrock" {
+        append(v, "instance-name", flag: "--instance-name", to: &args)
+        // setup.py _build_llm_args: only the visible provider group reaches
+        // argv, every set row as its `--flag value`.
+        let provider = value(v, "provider")
+        switch provider {
+        case "bedrock":
             append(v, "bedrock-region", flag: "--bedrock-region", to: &args)
+            let auth = value(v, "bedrock-auth-mode", "api_key")
             append(v, "bedrock-auth-mode", flag: "--bedrock-auth-mode", to: &args)
+            if auth == "iam_credentials" {
+                append(v, "bedrock-access-key-env", flag: "--bedrock-access-key-env", to: &args)
+                append(v, "bedrock-secret-key-env", flag: "--bedrock-secret-key-env", to: &args)
+                append(v, "bedrock-session-token-env", flag: "--bedrock-session-token-env", to: &args)
+            } else if auth == "profile" {
+                append(v, "bedrock-profile-name", flag: "--bedrock-profile-name", to: &args)
+            }
+            append(v, "bedrock-inference-profile", flag: "--bedrock-inference-profile", to: &args)
+            appendCSV(v, "bedrock-deployment", flag: "--bedrock-deployment", to: &args)
+        case "vertex_ai":
+            for key in ["vertex-project-id", "vertex-region", "vertex-auth-mode", "vertex-service-account-json-env"] {
+                append(v, key, flag: "--\(key)", to: &args)
+            }
+        case "azure":
+            for key in ["azure-endpoint", "azure-api-version", "azure-auth-mode"] {
+                append(v, key, flag: "--\(key)", to: &args)
+            }
+            appendCSV(v, "azure-deployment-alias", flag: "--azure-deployment-alias", to: &args)
+        default:
+            break
         }
+        if regionalOrCustomProviders.contains(provider) {
+            append(v, "tls-ca-cert-file", flag: "--tls-ca-cert-file", to: &args)
+            flag(v, "insecure-skip-verify", "--insecure-skip-verify", to: &args)
+        }
+        if llmInheritPaths.contains(value(v, "inherit-from")) {
+            append(v, "inherit-from", flag: "--inherit-from", to: &args)
+        }
+        // Off is the CLI's default: only an asked-for probe is sent.
+        flag(v, "ping", "--ping", to: &args)
         args.append("--non-interactive")
         commands.append(args)
         return commands
@@ -1146,33 +2039,43 @@ enum TUIWizards {
         if Int(value(v, "max-retries", "2")).map({ $0 >= 0 }) != true {
             return "Max retries must be a non-negative integer."
         }
+        if regionalOrCustomProviders.contains(value(v, "provider")),
+           !value(v, "tls-ca-cert-file").isEmpty, yes(v, "insecure-skip-verify") {
+            return "Choose either a TLS CA cert file or Disable TLS verification, not both."
+        }
         return nil
     }
 
     /// Gateway argv without the raw token; the secret persists via keys set.
-    private static func gatewayCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
+    /// setup.py build_wizard_args: a field left at the value it opened on
+    /// emits no flag, so an untouched Run is `setup gateway --non-interactive`
+    /// and never moves the gateway (`--host` / `--port` / `--api-port` and
+    /// `--verify` all keep the configured value when omitted).
+    static func gatewayCommands(_ v: [String: String], _ opened: [String: String]) -> [[String]] {
         var commands: [[String]] = []
         if !value(v, "token").isEmpty {
             commands.append(["keys", "set", "OPENCLAW_GATEWAY_TOKEN"])
         }
-        var args = ["setup", "gateway"]
+        var args = ["setup", "gateway", "--non-interactive"]
         flag(v, "remote", "--remote", to: &args)
-        append(v, "host", flag: "--host", to: &args)
-        append(v, "port", flag: "--port", to: &args)
-        append(v, "api-port", flag: "--api-port", to: &args)
+        appendChanged(v, opened, "host", flag: "--host", to: &args, fallback: gatewayRuntimeDefaults.host)
+        appendChanged(v, opened, "port", flag: "--port", to: &args, fallback: gatewayRuntimeDefaults.port)
+        appendChanged(v, opened, "api-port", flag: "--api-port", to: &args, fallback: gatewayRuntimeDefaults.apiPort)
         append(v, "ssm-param", flag: "--ssm-param", to: &args)
         append(v, "ssm-region", flag: "--ssm-region", to: &args)
         append(v, "ssm-profile", flag: "--ssm-profile", to: &args)
-        args.append(yes(v, "verify") ? "--verify" : "--no-verify")
-        args.append("--non-interactive")
+        if value(v, "verify", "yes") == "no" { args.append("--no-verify") }
         commands.append(args)
         return commands
     }
 
     private static func credentialValidation(_ v: [String: String]) -> String? {
-        guard value(v, "action", "list") == "set" else { return nil }
-        if value(v, "env").isEmpty { return "Environment variable name is required for set." }
-        if value(v, "secret").isEmpty { return "Secret value is required for set." }
+        let action = value(v, "action", "list")
+        guard ["set", "remove"].contains(action) else { return nil }
+        if value(v, "env").isEmpty { return "Environment variable name is required for \(action)." }
+        // The name becomes an argv word: refuse anything that is not one.
+        if !isEnvironmentVariableName(value(v, "env")) { return "Invalid environment variable name: \(value(v, "env"))." }
+        if action == "set", value(v, "secret").isEmpty { return "Secret value is required for set." }
         return nil
     }
 
@@ -1449,20 +2352,45 @@ enum TUIWizards {
         return nil
     }
 
-    private static func splunkCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
-        let mode = value(v, "mode", "splunk-o11y")
-        let modeFlag = mode == "splunk-o11y" ? "--o11y" : mode == "local-docker" ? "--logs" : "--enterprise"
-        var args = ["setup", "splunk", modeFlag, "--non-interactive"]
-        append(v, "realm", flag: "--realm", to: &args)
-        append(v, "hec-endpoint", flag: "--hec-endpoint", to: &args)
-        // Only the enterprise pipeline probes HEC, so the flag is only
-        // meaningful (and only visible) there.
-        if mode == "enterprise" { flag(v, "skip-test", "--skip-test", to: &args) }
-        flag(v, "accept-splunk-license", "--accept-splunk-license", to: &args)
-        args.append(yes(v, "traces") ? "--traces" : "--no-traces")
-        args.append(yes(v, "metrics") ? "--metrics" : "--no-metrics")
-        args.append(yes(v, "logs-export") ? "--logs-export" : "--no-logs-export")
-        return [args]
+    /// setup.py build_wizard_args (SPLUNK) and splunk_wizard_follow_up_intents.
+    /// Each row reaches argv only for a pipeline it belongs to; the O11y
+    /// signal switches only when changed from the form's defaults.
+    /// `--show-credentials` is not offered: it prints the generated HEC token
+    /// and bootstrap secret, which Activity would record.
+    static func splunkCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
+        let pipelines = splunkPipelines(v)
+        var args = ["setup", "splunk"]
+        if pipelines.o11y { args.append("--o11y") }
+        if pipelines.logs { args.append("--logs") }
+        if pipelines.enterprise { args.append("--enterprise") }
+        guard args.count > 2 else { return [] }
+        args.append("--non-interactive")
+        if pipelines.o11y {
+            append(v, "realm", flag: "--realm", to: &args)
+            append(v, "app-name", flag: "--app-name", to: &args, unless: "defenseclaw")
+        }
+        if pipelines.enterprise {
+            append(v, "hec-endpoint", flag: "--hec-endpoint", to: &args)
+            // Only the enterprise pipeline probes HEC, so the flag is only
+            // meaningful (and only visible) there.
+            flag(v, "skip-test", "--skip-test", to: &args)
+        }
+        if pipelines.logs || pipelines.enterprise {
+            for key in ["index", "source", "sourcetype"] { append(v, key, flag: "--\(key)", to: &args) }
+        }
+        if pipelines.logs { flag(v, "accept-splunk-license", "--accept-splunk-license", to: &args) }
+        if pipelines.o11y {
+            if value(v, "traces", "yes") == "no" { args.append("--no-traces") }
+            if value(v, "metrics", "yes") == "no" { args.append("--no-metrics") }
+            if value(v, "logs-export", "no") == "yes" { args.append("--logs-export") }
+        }
+        let disabling = yes(v, "disable")
+        if disabling { args.append("--disable") }
+        var commands = [args]
+        if pipelines.o11y, !disabling, yes(v, "apply-dashboards") {
+            commands.append(["setup", "splunk", "dashboards", "apply", "--yes"])
+        }
+        return commands
     }
 
     static func observabilityCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
@@ -1527,6 +2455,10 @@ enum TUIWizards {
         let action = value(v, "action", "add")
         if ["enable", "disable", "remove", "test"].contains(action), value(v, "name").isEmpty {
             return "Destination name is required for \(action)."
+        }
+        // The name becomes an argv word: the runtime's own rule, up front.
+        if !value(v, "name").isEmpty, value(v, "name").range(of: destinationNamePattern, options: .regularExpression) == nil {
+            return "Destination names start with a letter or digit and use letters, digits, '.', '_' and '-' (64 at most)."
         }
         if action == "test", Double(value(v, "test-timeout", "5")).map({ $0 > 0 }) != true {
             return "Probe timeout must be a positive number."
@@ -1603,6 +2535,48 @@ enum TUIWizards {
         return octets[0] == "127"
     }
 
+    /// observability/v8_presets.DESTINATION_NAME_RE.
+    static let destinationNamePattern = #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#
+    /// webhooks/writer._NAME_RE.
+    static let webhookNamePattern = #"^[a-z0-9][a-z0-9_-]{0,63}$"#
+
+    /// The names a `setup observability list --json` / `setup webhook list
+    /// --json` listing offers for enable / disable / remove / test / show.
+    /// The listing is untrusted input on its way to an argv word: only names
+    /// that match the runtime's own name rule are offered, and destinations
+    /// the compiler generated (the built-in local store) are left out.
+    static func listedResourceNames(fromListJSON output: String, pattern: String) -> [String] {
+        guard let start = output.firstIndex(of: "["),
+              let data = String(output[start...]).data(using: .utf8),
+              let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        else { return [] }
+        var seen: Set<String> = []
+        return rows.compactMap { row -> String? in
+            guard let name = row["name"] as? String, (row["generated"] as? Bool) != true,
+                  name.range(of: pattern, options: .regularExpression) != nil,
+                  seen.insert(name).inserted else { return nil }
+            return name
+        }
+    }
+
+    /// The listing a wizard's Name row picks from, or nil when it has none.
+    /// A connector reaches argv only from the static connector list.
+    static func resourceListArguments(wizardID: String, values: [String: String]) -> [String]? {
+        switch wizardID {
+        case "observability":
+            return ["setup", "observability", "list", "--json"]
+        case "webhooks":
+            let connector = value(values, "connector", "all")
+            return ["setup", "webhook", "list", "--json"] + (connectors.contains(connector) ? ["--connector", connector] : [])
+        default:
+            return nil
+        }
+    }
+
+    static func resourceNamePattern(wizardID: String) -> String {
+        wizardID == "webhooks" ? webhookNamePattern : destinationNamePattern
+    }
+
     static func webhookCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
         let action = value(v, "action", "add")
         var args = ["setup", "webhook", action]
@@ -1652,6 +2626,10 @@ enum TUIWizards {
         let action = value(v, "action", "add")
         if ["show", "enable", "disable", "remove", "test"].contains(action), value(v, "name").isEmpty {
             return "Webhook name is required for \(action)."
+        }
+        // The name becomes an argv word: the runtime's own rule, up front.
+        if !value(v, "name").isEmpty, value(v, "name").range(of: webhookNamePattern, options: .regularExpression) == nil {
+            return "Webhook names start with a lowercase letter or digit and use lowercase letters, digits, '_' and '-' (64 at most)."
         }
         if action == "test", Double(value(v, "test-timeout", "5")).map({ $0 > 0 }) != true {
             return "Test timeout must be a positive number."
@@ -1713,21 +2691,27 @@ enum TUIWizards {
         return nil
     }
 
-    private static func notificationCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
-        let slots = ["block_enforced", "block_would_block", "hitl_approval", "sources.hook", "sources.guardrail", "sources.asset_policy"]
-        var commands = slots.compactMap { slot -> [String]? in
-            let choice = value(v, slot, "unchanged")
-            return choice == "unchanged" ? nil : ["setup", "notifications-set", slot, choice]
+    /// setup.py notifications_routing_intents: one `setup notifications-set
+    /// <slot> on|off` per toggle that differs from the state the form opened
+    /// on; none when nothing changed. The gateway restarts once, after the
+    /// last change (never when Restart is off).
+    static func notificationCommands(_ v: [String: String], _ opened: [String: String]) -> [[String]] {
+        var commands = notificationSlots.compactMap { slot -> [String]? in
+            let current = value(v, slot.id, slot.fallback)
+            let before = opened[slot.id] ?? slot.fallback
+            return current == before ? nil : ["setup", "notifications-set", slot.id, current == "yes" ? "on" : "off"]
         }
-        if commands.count > 1 || (!yes(v, "restart") && !commands.isEmpty) {
-            for index in commands.indices where index < commands.count - (yes(v, "restart") ? 1 : 0) {
-                commands[index].append("--no-restart")
-            }
+        let restart = value(v, "restart", "yes") == "yes"
+        for index in commands.indices where !restart || index < commands.count - 1 {
+            commands[index].append("--no-restart")
         }
         return commands
     }
 
-    static func aiDiscoveryCommands(_ v: [String: String], _ mask: Bool) -> [[String]] {
+    /// `opened` is what the form opened on: Online Model Provenance is sent
+    /// only when changed (`agent discovery enable` keeps the saved choice
+    /// when the flag is omitted, and a runtime without the row sends none).
+    static func aiDiscoveryCommands(_ v: [String: String], _ mask: Bool, opened: [String: String] = [:]) -> [[String]] {
         if !yes(v, "enable") {
             var args = ["agent", "discovery", "disable", "--yes"]
             if !yes(v, "restart") { args.append("--no-restart") }
@@ -1741,6 +2725,10 @@ enum TUIWizards {
         for key in ["include-shell-history", "include-package-manifests", "include-env-var-names",
                     "include-network-domains", "allow-workspace-signatures", "store-raw-local-paths"] {
             args.append(yes(v, key) ? "--\(key)" : "--no-\(key)")
+        }
+        let provenance = value(v, "lookup-model-provenance-online", "no")
+        if provenance != (opened["lookup-model-provenance-online"] ?? "no") {
+            args.append(provenance == "yes" ? "--lookup-model-provenance-online" : "--no-lookup-model-provenance-online")
         }
         if !yes(v, "restart") { args.append("--no-restart") }
         if !yes(v, "scan") { args.append("--no-scan") }
@@ -1784,6 +2772,7 @@ enum TUIWizards {
             ("include_network_domains", "include-network-domains"),
             ("allow_workspace_signatures", "allow-workspace-signatures"),
             ("store_raw_local_paths", "store-raw-local-paths"),
+            ("lookup_model_provenance_online", "lookup-model-provenance-online"),
         ] {
             if let enabled = raw["ai_discovery.\(configKey)"]?.bool {
                 out[fieldKey] = enabled ? "yes" : "no"
@@ -1919,6 +2908,40 @@ enum TUIWizards {
 
     private static func value(_ values: [String: String], _ key: String, _ fallback: String = "") -> String {
         values[key]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? fallback
+    }
+
+    /// The TUI form rule for a seeded field (setup.py build_wizard_args:
+    /// `field.value == field.default` emits nothing): append `flag value`
+    /// only when the value is set and differs from what the form opened on
+    /// (`fallback` when the caller has no opened value for the key).
+    private static func appendChanged(_ values: [String: String], _ opened: [String: String], _ key: String,
+                                      flag: String, to args: inout [String], fallback: String = "") {
+        let current = value(values, key)
+        let before = opened[key].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? fallback
+        guard !current.isEmpty, current != before else { return }
+        args += [flag, current]
+    }
+
+    /// Whether `field` shows for `values`: its `visibleWhen` rules, ANDed
+    /// (the port of the TUI's per-field `visible_when`). `*nonempty*`
+    /// matches any non-empty driver value.
+    static func isVisible(_ field: WizardField, values: [String: String]) -> Bool {
+        for condition in [field.visibleWhen, field.visibleWhen2, field.visibleWhen3] {
+            guard let condition else { continue }
+            let current = values[condition.key] ?? ""
+            if condition.equals == ["*nonempty*"] {
+                if current.isEmpty { return false }
+            } else if !condition.equals.contains(current) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// The form's values plus the wizard's derived visibility drivers.
+    static func resolvedValues(of wizard: WizardDefinition, values: [String: String]) -> [String: String] {
+        guard let derived = wizard.derivedValues else { return values }
+        return values.merging(derived(values)) { _, computed in computed }
     }
 
     private static func yes(_ values: [String: String], _ key: String) -> Bool {
