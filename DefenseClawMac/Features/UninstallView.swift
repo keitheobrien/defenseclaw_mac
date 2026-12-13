@@ -98,6 +98,8 @@ struct UninstallSheet: View {
             }
 
             HStack {
+                // HIG: lower corner, opposite the dismissal buttons.
+                DocsHelpButton(DocsLinks.topic(.uninstall))
                 if running { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(result == nil ? "Cancel" : "Close", role: .cancel) { dismiss() }
@@ -168,19 +170,27 @@ struct RuntimeRollbackButton: View {
     var body: some View {
         Group {
             if let previousVersion {
-                Button("Roll Back to \(previousVersion)…") { confirming = true }
-                    .disabled(appState.updateOperationInProgress || !appState.installationMutationsAllowed)
-                    .help("Runs “defenseclaw rollback --yes”: restores the DefenseClaw install that the last upgrade replaced.")
-                    .alert("Roll back the DefenseClaw runtime?", isPresented: $confirming) {
-                        Button("Cancel", role: .cancel) {}
-                            .keyboardShortcut(.defaultAction)
-                        Button("Roll Back to \(previousVersion)", role: .destructive) { rollBack() }
-                    } message: {
-                        Text("Restores DefenseClaw \(previousVersion), the install the last upgrade replaced, and restarts the gateway. Agent hooks are offline until the gateway is back. Config and data return to the copy saved by that upgrade.")
-                    }
+                HStack {
+                    rollBackButton(previousVersion)
+                    DocsLearnMoreLink(.rollback)
+                        .font(.caption)
+                }
             }
         }
         .task(id: appState.installedRuntimeVersion) { await load() }
+    }
+
+    private func rollBackButton(_ previousVersion: String) -> some View {
+        Button("Roll Back to \(previousVersion)…") { confirming = true }
+            .disabled(appState.updateOperationInProgress || !appState.installationMutationsAllowed)
+            .help("Runs “defenseclaw rollback --yes”: restores the DefenseClaw install that the last upgrade replaced.")
+            .alert("Roll back the DefenseClaw runtime?", isPresented: $confirming) {
+                Button("Cancel", role: .cancel) {}
+                    .keyboardShortcut(.defaultAction)
+                Button("Roll Back to \(previousVersion)", role: .destructive) { rollBack() }
+            } message: {
+                Text("Restores DefenseClaw \(previousVersion), the install the last upgrade replaced, and restarts the gateway. Agent hooks are offline until the gateway is back. Config and data return to the copy saved by that upgrade.")
+            }
     }
 
     private func load() async {

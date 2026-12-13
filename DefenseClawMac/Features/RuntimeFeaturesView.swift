@@ -226,7 +226,12 @@ struct RuntimeFeaturesView: View {
                 Label(list.line, systemImage: list.signedOut ? "person.crop.circle.badge.exclamationmark" : "info.circle")
                     .foregroundStyle(list.note.isEmpty ? Color.secondary : Cisco.orange)
                     .textSelection(.enabled)
-                if list.signedOut { Text("Use Actions → Sign in.").foregroundStyle(.secondary) }
+                if list.signedOut {
+                    HStack(spacing: 8) {
+                        Text("Use Actions → Sign in.").foregroundStyle(.secondary)
+                        DocsLearnMoreLink(.substrateSignIn)
+                    }
+                }
             }
             if list.rows.isEmpty, list.note.isEmpty { Text("No active agents are visible to this account.") }
             ForEach(list.rows) { agent in

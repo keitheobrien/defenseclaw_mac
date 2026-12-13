@@ -366,6 +366,8 @@ struct SandboxesView: View {
                 Button("Run sandbox doctor") { runCLI("Sandbox doctor", ["sandbox", "doctor"], mutation: false) }
                     .controlSize(.small)
             }
+            DocsLearnMoreLink(snapshot.managed ? .sandboxAccountDenied : .sandboxesUnavailable)
+                .font(.caption)
         }
     }
 
@@ -425,6 +427,7 @@ struct SandboxesView: View {
         // (SandboxesPanelModel.managed_off_text).
         case "off" where snapshot.managed:
             DCEmptyState(title: "Sandboxes are off", message: snapshot.headline, systemImage: "building.2")
+            DocsLearnMoreLink(.sandboxAccountDenied)
         case "off" where !snapshot.status.gatewayElsewhere.isEmpty:
             // Setup would stop at the other account's gateway (GAP-0307).
             DCEmptyState(
@@ -441,9 +444,11 @@ struct SandboxesView: View {
                 systemImage: "cube.transparent"
             )
             Button("Open Setup") { appState.selectedPanel = .setup }
+            DocsLearnMoreLink(.sandboxesOff)
         case "unavailable":
             DCEmptyState(title: "Sandboxes are unavailable", message: snapshot.headline, systemImage: "exclamationmark.triangle")
             Button("Run sandbox doctor") { runCLI("Sandbox doctor", ["sandbox", "doctor"], mutation: false) }
+            DocsLearnMoreLink(snapshot.managed ? .sandboxAccountDenied : .sandboxesUnavailable)
         default:
             DCEmptyState(title: "Sandboxes", message: snapshot.headline, systemImage: "cube.transparent")
         }
@@ -643,6 +648,11 @@ struct SandboxesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                    DocsLearnMoreLink(.sandboxAdminControls)
+                        .font(.caption)
+                } else if !snapshot.currentBlocks().isEmpty {
+                    DocsLearnMoreLink(.sandboxNetwork, title: "About Blocked Sites")
+                        .font(.caption)
                 }
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(events) { event in

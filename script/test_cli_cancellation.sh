@@ -19,6 +19,7 @@ CLANG_MODULE_CACHE_PATH="$MODULE_CACHE" xcrun swiftc \
   "$ROOT/DefenseClawMac/DataLayer/CommandRegistry.swift" \
   "$ROOT/DefenseClawMac/DataLayer/CommandLineModel.swift" \
   "$ROOT/DefenseClawMac/DataLayer/CommandActivityStore.swift" \
+  "$ROOT/DefenseClawMac/DataLayer/DocsLinks.swift" \
   "$ROOT/Tests/CLICancellationTests.swift" \
   -o "$BUILD_DIR/CLICancellationTests"
 

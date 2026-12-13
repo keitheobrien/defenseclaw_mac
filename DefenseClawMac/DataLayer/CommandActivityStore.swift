@@ -49,6 +49,9 @@ struct CommandActivityEntry: Identifiable, Sendable {
     /// What "Run Again" repeats (the TUI Activity panel's `!`), or nil when
     /// the run cannot be repeated from here.
     var rerun: Rerun? = nil
+    /// The command's page in the DefenseClaw documentation, chosen from its
+    /// command words only (DocsLinks.command); nil for a command with none.
+    var docs: DocsLink? = nil
 
     /// The exact binary and argv of a finished run that carried nothing
     /// secret. The TUI's rerun keeps the run's stdin and environment; the
@@ -152,7 +155,8 @@ final class CommandActivityStore {
                     binary: binary, arguments: arguments, mutation: mutation,
                     hasStandardInput: standardInput != nil, hasEnvironment: !environment.isEmpty,
                     summarizedOutput: outputSummary != nil
-                )
+                ),
+                docs: DocsLinks.command(binary: binary, arguments: arguments)
             ),
             at: 0
         )

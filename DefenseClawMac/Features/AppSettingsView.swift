@@ -52,149 +52,153 @@ private struct GeneralSettings: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
-        Form {
-            Section("General") {
-                Toggle("Show Dock icon", isOn: $showDockIcon)
-                    .onChange(of: showDockIcon) { _, newValue in
-                        UserDefaults.standard.set(newValue, forKey: "showDockIconResolved")
-                        NSApp.setActivationPolicy(newValue ? .regular : .accessory)
-                        if newValue { NSApp.activate(ignoringOtherApps: true) }
-                        if !newValue { hideOnMinimize = false }
-                    }
-                Toggle("Hide instead of minimize", isOn: $hideOnMinimize)
-                    .disabled(!showDockIcon)
-                Text(showDockIcon
-                     ? "When enabled, the yellow window button temporarily removes the Dock icon. Reopen from the menu bar shield."
-                     : "The app is already menu-bar-only while the Dock icon is hidden.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Launch at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, newValue in
-                        do {
-                            if newValue { try SMAppService.mainApp.register() }
-                            else { try SMAppService.mainApp.unregister() }
-                        } catch {
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
+        VStack(spacing: 0) {
+            Form {
+                Section("General") {
+                    Toggle("Show Dock icon", isOn: $showDockIcon)
+                        .onChange(of: showDockIcon) { _, newValue in
+                            UserDefaults.standard.set(newValue, forKey: "showDockIconResolved")
+                            NSApp.setActivationPolicy(newValue ? .regular : .accessory)
+                            if newValue { NSApp.activate(ignoringOtherApps: true) }
+                            if !newValue { hideOnMinimize = false }
                         }
-                    }
-                Label("Closing the window keeps DefenseClaw running in the menu bar. Use Quit in the menu bar popover (or ⌘Q) to fully exit.",
-                      systemImage: "menubar.arrow.up.rectangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("Updates — Mac app (this application)") {
-                LabeledContent("Installed", value: UpdateChecker.currentVersion)
-                if let update = appState.availableUpdate {
-                    LabeledContent("Available", value: update.tag)
-                    macAppStatus
-                } else {
-                    LabeledContent("Status",
-                                   value: appState.appUpdateCheckFailed
-                                       ? "Could not check (offline or GitHub rate-limited)"
-                                       : "Up to date")
-                }
-            }
-
-            Section("Updates — DefenseClaw runtime (CLI + gateway)") {
-                LabeledContent("Installed", value: runtimeInstalledValue)
-                if let notice = appState.runtimeInstallationPolicyNotice {
-                    Text(notice)
+                    Toggle("Hide instead of minimize", isOn: $hideOnMinimize)
+                        .disabled(!showDockIcon)
+                    Text(showDockIcon
+                         ? "When enabled, the yellow window button temporarily removes the Dock icon. Reopen from the menu bar shield."
+                         : "The app is already menu-bar-only while the Dock icon is hidden.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                if let update = appState.availableRuntimeUpdate {
-                    LabeledContent("Available") {
-                        HStack {
-                            Text(update.tag)
-                            if appState.sourceDevelopmentRuntimeDetected {
-                                RuntimeSourceSwitchButton().controlSize(.small)
+                    Toggle("Launch at login", isOn: $launchAtLogin)
+                        .onChange(of: launchAtLogin) { _, newValue in
+                            do {
+                                if newValue { try SMAppService.mainApp.register() }
+                                else { try SMAppService.mainApp.unregister() }
+                            } catch {
+                                launchAtLogin = SMAppService.mainApp.status == .enabled
                             }
                         }
-                    }
-                    runtimeStatus
-                    if appState.openCodeUpgradeRetry != nil {
-                        RuntimeUpgradeOpenCodeButton().controlSize(.small)
-                    }
-                    if appState.sourceDevelopmentRuntimeDetected, let url = URL(string: update.htmlURL) {
-                        Link("Review newer runtime release", destination: url)
-                        Text("Keep using your checkout, or explicitly switch to the published release. Your source files stay in place.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let command = runtimeUpgradeCommand {
-                        Button("Copy Upgrade Command") {
-                            copyToPasteboard(command)
-                        }
-                        .controlSize(.small)
-                        Text(command)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("Authenticated runtime upgrade command")
-                    }
-                    if !appState.sourceDevelopmentRuntimeDetected {
-                        Text("Upgrade Runtime runs the selected runtime’s built-in updater for the displayed release. It verifies downloads, handles migrations and rollback, and restarts runtime services. Progress appears in Activity; the Mac app is preserved. Upgrading from 0.x to 1.x migrates configuration to schema 9 and starts a new audit history, retaining the old database in the rollback snapshot.")
+                    Label("Closing the window keeps DefenseClaw running in the menu bar. Use Quit in the menu bar popover (or ⌘Q) to fully exit.",
+                          systemImage: "menubar.arrow.up.rectangle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    }
-                } else {
-                    LabeledContent("Status", value: runtimeStatusSummary)
-                    runtimeStatus
                 }
-                if shouldShowRuntimeUpgradeLog {
-                    Button("Copy Full Upgrade Log") { copyToPasteboard(appState.runtimeUpgradeOutput) }
-                        .controlSize(.small)
-                }
-                if let payload = RuntimePayload.bundled {
-                    LabeledContent("Bundled payload", value: "v\(payload.version)")
-                    installStateRow
-                    if appState.existingRuntimeInstallation == nil {
-                        Button("Install Runtime v\(payload.version) (fresh install only)") {
-                            Task { await appState.installBundledRuntime() }
-                        }
-                        .disabled(appState.runtimeInstallState.isRunning || runtimeActionDisabled)
-                        Text("Fresh installs only. A true fresh install lays the bundled runtime into \(appState.installationContext.homeRoot.path) and ~/.local/bin. Configuration, tokens, and the audit database are never touched. Dependency download from PyPI requires network.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                Section("Updates — Mac app (this application)") {
+                    LabeledContent("Installed", value: UpdateChecker.currentVersion)
+                    if let update = appState.availableUpdate {
+                        LabeledContent("Available", value: update.tag)
+                        macAppStatus
                     } else {
-                        Text("Bundled installation is unavailable because an existing runtime was detected. Use the runtime updater only when it identifies a newer release.")
+                        LabeledContent("Status",
+                                       value: appState.appUpdateCheckFailed
+                                           ? "Could not check (offline or GitHub rate-limited)"
+                                           : "Up to date")
+                    }
+                }
+
+                Section("Updates — DefenseClaw runtime (CLI + gateway)") {
+                    LabeledContent("Installed", value: runtimeInstalledValue)
+                    if let notice = appState.runtimeInstallationPolicyNotice {
+                        Text(notice)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
-                }
-            }
-
-            Section("Update Actions") {
-                HStack(spacing: 8) {
-                    Button(macAppButtonTitle) {
-                        appState.performMacAppUpgradeCheck()
-                    }
-                    .disabled(macAppActionDisabled)
-
-                    if !appState.sourceDevelopmentRuntimeDetected {
-                        Button(runtimeButtonTitle) {
-                            appState.performRuntimeUpgradeCheck()
+                    if let update = appState.availableRuntimeUpdate {
+                        LabeledContent("Available") {
+                            HStack {
+                                Text(update.tag)
+                                if appState.sourceDevelopmentRuntimeDetected {
+                                    RuntimeSourceSwitchButton().controlSize(.small)
+                                }
+                            }
                         }
-                        .disabled(runtimeActionDisabled)
+                        runtimeStatus
+                        if appState.openCodeUpgradeRetry != nil {
+                            RuntimeUpgradeOpenCodeButton().controlSize(.small)
+                        }
+                        if appState.sourceDevelopmentRuntimeDetected, let url = URL(string: update.htmlURL) {
+                            Link("Review newer runtime release", destination: url)
+                            Text("Keep using your checkout, or explicitly switch to the published release. Your source files stay in place.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let command = runtimeUpgradeCommand {
+                            Button("Copy Upgrade Command") {
+                                copyToPasteboard(command)
+                            }
+                            .controlSize(.small)
+                            Text(command)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                                .accessibilityLabel("Authenticated runtime upgrade command")
+                        }
+                        if !appState.sourceDevelopmentRuntimeDetected {
+                            Text("Upgrade Runtime runs the selected runtime’s built-in updater for the displayed release. It verifies downloads, handles migrations and rollback, and restarts runtime services. Progress appears in Activity; the Mac app is preserved. Upgrading from 0.x to 1.x migrates configuration to schema 9 and starts a new audit history, retaining the old database in the rollback snapshot.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        LabeledContent("Status", value: runtimeStatusSummary)
+                        runtimeStatus
                     }
-
-                    Button(bothButtonTitle) {
-                        appState.performBothUpgrades()
+                    if shouldShowRuntimeUpgradeLog {
+                        Button("Copy Full Upgrade Log") { copyToPasteboard(appState.runtimeUpgradeOutput) }
+                            .controlSize(.small)
                     }
-                    .disabled(macAppActionDisabled || runtimeActionDisabled)
+                    if let payload = RuntimePayload.bundled {
+                        LabeledContent("Bundled payload", value: "v\(payload.version)")
+                        installStateRow
+                        if appState.existingRuntimeInstallation == nil {
+                            Button("Install Runtime v\(payload.version) (fresh install only)") {
+                                Task { await appState.installBundledRuntime() }
+                            }
+                            .disabled(appState.runtimeInstallState.isRunning || runtimeActionDisabled)
+                            Text("Fresh installs only. A true fresh install lays the bundled runtime into \(appState.installationContext.homeRoot.path) and ~/.local/bin. Configuration, tokens, and the audit database are never touched. Dependency download from PyPI requires network.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Bundled installation is unavailable because an existing runtime was detected. Use the runtime updater only when it identifies a newer release.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                // `defenseclaw rollback`: present only while the runtime
-                // keeps the install the last upgrade replaced.
-                RuntimeRollbackButton()
+
+                Section("Update Actions") {
+                    HStack(spacing: 8) {
+                        Button(macAppButtonTitle) {
+                            appState.performMacAppUpgradeCheck()
+                        }
+                        .disabled(macAppActionDisabled)
+
+                        if !appState.sourceDevelopmentRuntimeDetected {
+                            Button(runtimeButtonTitle) {
+                                appState.performRuntimeUpgradeCheck()
+                            }
+                            .disabled(runtimeActionDisabled)
+                        }
+
+                        Button(bothButtonTitle) {
+                            appState.performBothUpgrades()
+                        }
+                        .disabled(macAppActionDisabled || runtimeActionDisabled)
+                    }
+                    // `defenseclaw rollback`: present only while the runtime
+                    // keeps the install the last upgrade replaced.
+                    RuntimeRollbackButton()
+                }
+                Text("The menu bar shield is always available while DefenseClaw is running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Text("The menu bar shield is always available while DefenseClaw is running.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            .formStyle(.grouped)
+            // HIG: a settings pane's help button, in a lower corner.
+            DocsHelpFooter(DocsLinks.settingsPane("general"))
         }
-        .formStyle(.grouped)
         .task {
             await appState.refreshInstalledRuntimeVersion()
         }
@@ -356,49 +360,53 @@ private struct MonitoringSettings: View {
     @AppStorage(SettingsKeys.backgroundMonitoring) private var backgroundMonitoring = true
 
     var body: some View {
-        Form {
-            Section("Refresh cadence") {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Health pulse")
-                        Spacer()
-                        Text("\(Int(pulseInterval))s")
-                            .font(.body.monospacedDigit())
+        VStack(spacing: 0) {
+            Form {
+                Section("Refresh cadence") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Health pulse")
+                            Spacer()
+                            Text("\(Int(pulseInterval))s")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $pulseInterval, in: 2...60, step: 1) {
+                            Text("Health pulse")
+                        } minimumValueLabel: { Text("2s").font(.caption2) }
+                          maximumValueLabel: { Text("60s").font(.caption2) }
+                        .labelsHidden()
+                        Text("Drives the menu bar icon, health card, and alert detection.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $pulseInterval, in: 2...60, step: 1) {
-                        Text("Health pulse")
-                    } minimumValueLabel: { Text("2s").font(.caption2) }
-                      maximumValueLabel: { Text("60s").font(.caption2) }
-                    .labelsHidden()
-                    Text("Drives the menu bar icon, health card, and alert detection.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Background refresh")
-                        Spacer()
-                        Text(backgroundInterval >= 60
-                             ? "\(Int(backgroundInterval / 60))m" : "\(Int(backgroundInterval))s")
-                            .font(.body.monospacedDigit())
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Background refresh")
+                            Spacer()
+                            Text(backgroundInterval >= 60
+                                 ? "\(Int(backgroundInterval / 60))m" : "\(Int(backgroundInterval))s")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $backgroundInterval, in: 15...300, step: 15) {
+                            Text("Background refresh")
+                        } minimumValueLabel: { Text("15s").font(.caption2) }
+                          maximumValueLabel: { Text("5m").font(.caption2) }
+                        .labelsHidden()
+                        Text("Cadence for heavier panels (audit counts, AI usage) while the app runs.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $backgroundInterval, in: 15...300, step: 15) {
-                        Text("Background refresh")
-                    } minimumValueLabel: { Text("15s").font(.caption2) }
-                      maximumValueLabel: { Text("5m").font(.caption2) }
-                    .labelsHidden()
-                    Text("Cadence for heavier panels (audit counts, AI usage) while the app runs.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Toggle("Keep monitoring while window is hidden", isOn: $backgroundMonitoring)
                 }
             }
-            Section {
-                Toggle("Keep monitoring while window is hidden", isOn: $backgroundMonitoring)
-            }
+            .formStyle(.grouped)
+            // HIG: a settings pane's help button, in a lower corner.
+            DocsHelpFooter(DocsLinks.settingsPane("monitoring"))
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -410,21 +418,25 @@ private struct NotificationSettings: View {
     @AppStorage(SettingsKeys.seenAlertHighWater) private var seenAlertHighWater: Double = 0
 
     var body: some View {
-        Form {
-            Section("Desktop notifications") {
-                Toggle("Notify on CRITICAL findings", isOn: $notifyCritical)
-                Toggle("Notify on HIGH findings", isOn: $notifyHigh)
-                Toggle("Notify when gateway goes offline / recovers", isOn: $notifyGatewayOffline)
-                Toggle("Notify on sandbox blocks and approval requests", isOn: $notifySandboxEvents)
-                Text("Notifications include target and severity only — never prompt or payload contents.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            Form {
+                Section("Desktop notifications") {
+                    Toggle("Notify on CRITICAL findings", isOn: $notifyCritical)
+                    Toggle("Notify on HIGH findings", isOn: $notifyHigh)
+                    Toggle("Notify when gateway goes offline / recovers", isOn: $notifyGatewayOffline)
+                    Toggle("Notify on sandbox blocks and approval requests", isOn: $notifySandboxEvents)
+                    Text("Notifications include target and severity only — never prompt or payload contents.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Button("Reset seen-alert history") { seenAlertHighWater = 0 }
+                }
             }
-            Section {
-                Button("Reset seen-alert history") { seenAlertHighWater = 0 }
-            }
+            .formStyle(.grouped)
+            // HIG: a settings pane's help button, in a lower corner.
+            DocsHelpFooter(DocsLinks.settingsPane("notifications"))
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -440,101 +452,109 @@ private struct ConnectionSettings: View {
     @State private var uninstallPresented = false
 
     var body: some View {
-        Form {
-            Section("Gateway") {
-                LabeledContent("Endpoint", value: "http://\(appState.config.gatewayHost):\(appState.config.gatewayPort)")
-                LabeledContent("Token", value: appState.config.gatewayToken == nil ? "not set" : "configured (hidden)")
-                Toggle("Start gateway automatically", isOn: $autoStartGateway)
-                    .disabled(!appState.installationMutationsAllowed)
-                Text("Starts the gateway after setup and whenever DefenseClawMac opens, including after an app update. A running gateway is left in place.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Run gateway as administrator", isOn: $gatewayAdministratorMode)
-                    .disabled(!appState.installationMutationsAllowed)
-                Text("Starts your installed gateway with macOS administrator authorization. Your runtime installation is preserved; background-service approval may also be required.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if gatewayAdministratorMode {
-                    LabeledContent("Gateway executable", value: "~/.local/bin/defenseclaw-gateway")
-                    LabeledContent("Background service", value: administratorServiceStatus)
-                    Text("If approval is needed, allow DefenseClaw in Background Service Settings, then try Start or Restart again.")
+        VStack(spacing: 0) {
+            Form {
+                Section("Gateway") {
+                    LabeledContent("Endpoint", value: "http://\(appState.config.gatewayHost):\(appState.config.gatewayPort)")
+                    LabeledContent("Token", value: appState.config.gatewayToken == nil ? "not set" : "configured (hidden)")
+                    Toggle("Start gateway automatically", isOn: $autoStartGateway)
+                        .disabled(!appState.installationMutationsAllowed)
+                    Text("Starts the gateway after setup and whenever DefenseClawMac opens, including after an app update. A running gateway is left in place.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Toggle("Run gateway as administrator", isOn: $gatewayAdministratorMode)
+                        .disabled(!appState.installationMutationsAllowed)
+                    Text("Starts your installed gateway with macOS administrator authorization. Your runtime installation is preserved; background-service approval may also be required.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if gatewayAdministratorMode {
+                        LabeledContent("Gateway executable", value: "~/.local/bin/defenseclaw-gateway")
+                        LabeledContent("Background service", value: administratorServiceStatus)
+                        Text("If approval is needed, allow DefenseClaw in Background Service Settings, then try Start or Restart again.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack {
+                            Button("Background Service Settings…") {
+                                GatewayAdministratorClient.openServiceSettings()
+                            }
+                            Button("Full Disk Access…") {
+                                GatewayAdministratorClient.openFullDiskAccessSettings()
+                            }
+                        }
+                        .controlSize(.small)
+                        Text("For Runtime agent actions, add /usr/bin/eslogger to Full Disk Access. iTerm's permission does not transfer to the background gateway.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                Section("Installation") {
+                    LabeledContent("Selected by", value: appState.installationContext.source.label)
+                    LabeledContent("Access", value: appState.installationContext.accessMode.label)
+                    if let reason = appState.installationReadOnlyReason {
+                        Label(reason, systemImage: "lock.shield")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if case .managedReadOnly = appState.installationContext.accessMode {
+                            DocsLearnMoreLink(.managedInstallation)
+                                .font(.caption)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Config path override")
+                        TextField("absolute path to config.yaml", text: $configPathOverride)
+                            .textFieldStyle(.roundedBorder)
+                        Text("DEFENSECLAW_CONFIG takes precedence. Leave blank to use DEFENSECLAW_HOME, the managed package, or ~/.defenseclaw.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     HStack {
-                        Button("Background Service Settings…") {
-                            GatewayAdministratorClient.openServiceSettings()
+                        Button("Apply Installation") {
+                            appState.applyInstallationConfigOverride(configPathOverride)
                         }
-                        Button("Full Disk Access…") {
-                            GatewayAdministratorClient.openFullDiskAccessSettings()
+                        .disabled(!appState.installationContextSwitchAllowed)
+                        Button("Use Automatic Selection") {
+                            configPathOverride = ""
+                            appState.applyInstallationConfigOverride("")
                         }
+                        .disabled(
+                            !appState.installationContextSwitchAllowed
+                                || (configPathOverride.isEmpty
+                                    && appState.installationContext.source != .appOverride)
+                        )
                     }
-                    .controlSize(.small)
-                    Text("For Runtime agent actions, add /usr/bin/eslogger to Full Disk Access. iTerm's permission does not transfer to the background gateway.")
+                }
+                // Paths get their own line, monospaced + selectable, so long
+                // values aren't clipped by the label/value column truncation.
+                Section("Files") {
+                    pathRow("Config", appState.installationContext.configURL.path)
+                    pathRow("Data", appState.installationContext.dataDirectory.path)
+                    pathRow("Environment", appState.installationContext.environmentURL.path)
+                    pathRow("Audit DB", appState.installationContext.auditDBURL.path)
+                    pathRow("Virtual environment", appState.installationContext.venvURL.path)
+                    pathRow("Gateway log", appState.installationContext.gatewayLogURL.path)
+                }
+                Section("defenseclaw CLI") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Binary path (optional override)")
+                        TextField("auto-detected on PATH if blank", text: $binaryPath)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Button("Reload config.yaml now") { appState.reloadConfig() }
+                }
+                // The TUI's Overview `X` chooser.
+                Section("Remove DefenseClaw") {
+                    Button("Uninstall DefenseClaw…") { uninstallPresented = true }
+                    Text("Preview the plan first. Uninstalling removes the hooks and plugin integration from your agents; deleting data or binaries is a separate, confirmed choice.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
                 }
             }
-            Section("Installation") {
-                LabeledContent("Selected by", value: appState.installationContext.source.label)
-                LabeledContent("Access", value: appState.installationContext.accessMode.label)
-                if let reason = appState.installationReadOnlyReason {
-                    Label(reason, systemImage: "lock.shield")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Config path override")
-                    TextField("absolute path to config.yaml", text: $configPathOverride)
-                        .textFieldStyle(.roundedBorder)
-                    Text("DEFENSECLAW_CONFIG takes precedence. Leave blank to use DEFENSECLAW_HOME, the managed package, or ~/.defenseclaw.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("Apply Installation") {
-                        appState.applyInstallationConfigOverride(configPathOverride)
-                    }
-                    .disabled(!appState.installationContextSwitchAllowed)
-                    Button("Use Automatic Selection") {
-                        configPathOverride = ""
-                        appState.applyInstallationConfigOverride("")
-                    }
-                    .disabled(
-                        !appState.installationContextSwitchAllowed
-                            || (configPathOverride.isEmpty
-                                && appState.installationContext.source != .appOverride)
-                    )
-                }
-            }
-            // Paths get their own line, monospaced + selectable, so long
-            // values aren't clipped by the label/value column truncation.
-            Section("Files") {
-                pathRow("Config", appState.installationContext.configURL.path)
-                pathRow("Data", appState.installationContext.dataDirectory.path)
-                pathRow("Environment", appState.installationContext.environmentURL.path)
-                pathRow("Audit DB", appState.installationContext.auditDBURL.path)
-                pathRow("Virtual environment", appState.installationContext.venvURL.path)
-                pathRow("Gateway log", appState.installationContext.gatewayLogURL.path)
-            }
-            Section("defenseclaw CLI") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Binary path (optional override)")
-                    TextField("auto-detected on PATH if blank", text: $binaryPath)
-                        .textFieldStyle(.roundedBorder)
-                }
-                Button("Reload config.yaml now") { appState.reloadConfig() }
-            }
-            // The TUI's Overview `X` chooser.
-            Section("Remove DefenseClaw") {
-                Button("Uninstall DefenseClaw…") { uninstallPresented = true }
-                Text("Preview the plan first. Uninstalling removes the hooks and plugin integration from your agents; deleting data or binaries is a separate, confirmed choice.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            .formStyle(.grouped)
+            // HIG: a settings pane's help button, in a lower corner.
+            DocsHelpFooter(DocsLinks.settingsPane("connection"))
         }
-        .formStyle(.grouped)
         .sheet(isPresented: $uninstallPresented) {
             UninstallSheet()
                 .environment(appState)

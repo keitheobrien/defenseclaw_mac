@@ -251,6 +251,11 @@ struct CommandPaletteView: View {
             runOutput
             Spacer()
             HStack {
+                // HIG: the sheet's help button, lower corner opposite Run;
+                // it opens this command's reference.
+                DocsHelpButton(
+                    DocsLinks.command(binary: command.binary, arguments: command.arguments) ?? DocsLinks.topic(.commandReference)
+                )
                 Button {
                     copyToPasteboard(command.previewCommand(extraArguments: extras))
                 } label: {
@@ -447,6 +452,7 @@ struct CommandPaletteView: View {
             runOutput
             Spacer()
             HStack {
+                DocsHelpButton(typedCommandDocs)
                 Button {
                     if case .success(let typed)? = typedCommand { copyToPasteboard(typed.previewCommand) }
                 } label: {
@@ -469,6 +475,16 @@ struct CommandPaletteView: View {
             }
         }
         .padding(18)
+    }
+
+    /// The reference for the typed command, once it parses; the command
+    /// reference until then.
+    private var typedCommandDocs: DocsLink {
+        if case .success(let typed)? = typedCommand,
+           let link = DocsLinks.command(binary: typed.binary, arguments: typed.arguments) {
+            return link
+        }
+        return DocsLinks.topic(.commandReference)
     }
 
     private func typedCommandMutates(_ typed: TypedCommand) -> Bool {

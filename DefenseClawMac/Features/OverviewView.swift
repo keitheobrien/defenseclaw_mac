@@ -509,11 +509,15 @@ struct OverviewView: View {
                     Text("Audit, Logs, Activity, and alert history remain available. Start the gateway to restore live monitoring.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button(gatewayActionTitle("Start")) {
-                        runGatewayLifecycle("start")
+                    HStack(spacing: 10) {
+                        Button(gatewayActionTitle("Start")) {
+                            runGatewayLifecycle("start")
+                        }
+                        .controlSize(.small)
+                        .disabled(!appState.installationMutationsAllowed)
+                        DocsLearnMoreLink(.gatewayDown)
+                            .font(.caption)
                     }
-                    .controlSize(.small)
-                    .disabled(!appState.installationMutationsAllowed)
                 }
             }
         }
@@ -659,6 +663,14 @@ struct OverviewView: View {
                 }
                 .width(66)
             }
+            // Each connector's own page: the standard place for a row's
+            // secondary actions is its context menu.
+            .contextMenu(forSelectionType: String.self) { names in
+                if names.count == 1, let name = names.first, let link = DocsLinks.connector(name),
+                   DocsLinks.applies(toRuntimeVersion: appState.installedRuntimeVersion) {
+                    Link("\(friendlyConnectorName(name)) Documentation", destination: link.url)
+                }
+            }
             .frame(height: CGFloat(rows.count) * 28 + 32)
             .scrollDisabled(true)
             if let connectorSetupError = appState.connectorSetupError {
@@ -676,6 +688,10 @@ struct OverviewView: View {
                         .foregroundStyle(.tertiary)
                     Spacer()
                     if !scopeConnector.isEmpty {
+                        if let link = DocsLinks.connector(scopeConnector) {
+                            DocsLearnMoreLink(link, title: "\(friendlyConnectorName(scopeConnector)) Documentation")
+                                .font(.caption)
+                        }
                         Button("Open \(friendlyConnectorName(scopeConnector)) Alerts") {
                             appState.openAlerts(filter: .all)
                         }

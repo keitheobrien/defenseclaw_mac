@@ -903,6 +903,7 @@ private struct MCPSetSheet: View {
             }
             Spacer()
             HStack {
+                DocsHelpButton(DocsLinks.topic(.mcpServers))
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Review") {
@@ -964,6 +965,7 @@ private struct CatalogInstallSheet: View {
             }
             Spacer()
             HStack {
+                DocsHelpButton(DocsLinks.topic(.installScan))
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Review") { onReview(invocation) }
