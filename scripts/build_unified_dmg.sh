@@ -490,15 +490,20 @@ mkdir -p "$ZIP_CHECK"
 ditto -x -k "$RELEASE_ZIP" "$ZIP_CHECK"
 codesign --verify --strict --deep --verbose=2 "$ZIP_CHECK/$APP_NAME.app"
 verify_gateway_admin_bundle "$ZIP_CHECK/$APP_NAME.app" "$TEAM_ID"
-xcrun stapler validate "$ZIP_CHECK/$APP_NAME.app"
-spctl -a -t install -vv "$ZIP_CHECK/$APP_NAME.app"
+# An iteration build has no ticket to validate and Gatekeeper would reject it.
+if [[ "${SKIP_NOTARIZE:-0}" != "1" ]]; then
+    xcrun stapler validate "$ZIP_CHECK/$APP_NAME.app"
+    spctl -a -t install -vv "$ZIP_CHECK/$APP_NAME.app"
+fi
 PORTABLE_ZIP_CHECK="$WORK/app-only-unzip-check"
 mkdir -p "$PORTABLE_ZIP_CHECK"
 /usr/bin/unzip -q "$RELEASE_ZIP" -d "$PORTABLE_ZIP_CHECK"
 codesign --verify --strict --deep --verbose=2 "$PORTABLE_ZIP_CHECK/$APP_NAME.app"
 verify_gateway_admin_bundle "$PORTABLE_ZIP_CHECK/$APP_NAME.app" "$TEAM_ID"
-xcrun stapler validate "$PORTABLE_ZIP_CHECK/$APP_NAME.app"
-spctl -a -t install -vv "$PORTABLE_ZIP_CHECK/$APP_NAME.app"
+if [[ "${SKIP_NOTARIZE:-0}" != "1" ]]; then
+    xcrun stapler validate "$PORTABLE_ZIP_CHECK/$APP_NAME.app"
+    spctl -a -t install -vv "$PORTABLE_ZIP_CHECK/$APP_NAME.app"
+fi
 
 # ── 6. Unified variant: copy, inject RuntimePayload, re-sign ─────────────────
 step "Injecting RuntimePayload (runtime $RUNTIME_VERSION)"
