@@ -126,6 +126,7 @@ struct SandboxLaunchSheet: View {
                 Label(reason, systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
+                DocsHelpButton(DocsLinks.topic(.sandboxFirstSession))
                 Button("Close", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Copy for Terminal") { copyCommand() }
@@ -237,6 +238,7 @@ struct SandboxPolicySheet: View {
                 + "In Terminal: defenseclaw sandbox policy explain")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
+                DocsHelpButton(DocsLinks.topic(.sandboxAdminControls))
                 Button("Refresh") { Task { await reload() } }.disabled(loading)
                 if loading { ProgressView().controlSize(.small) }
                 Spacer()
@@ -311,6 +313,7 @@ struct SandboxUndoSheet: View {
                 .background(Cisco.surfacePanel, in: RoundedRectangle(cornerRadius: 6))
             }
             HStack {
+                DocsHelpButton(DocsLinks.topic(.sandboxUndo))
                 Button(nothingToUndo || failed ? "Close" : "Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()

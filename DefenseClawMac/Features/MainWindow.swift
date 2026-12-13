@@ -39,20 +39,25 @@ struct MainWindow: View {
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
-            panelView(selectedPanel)
-                // Panels whose content is short (an empty state, a loading
-                // line) stay pinned under the toolbar instead of floating
-                // to the middle of the window.
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .navigationTitle(selectedPanel.title)
-                // Banners sit in the layout (not an overlay) so they push the
-                // panel down instead of covering what the person is reading.
-                .safeAreaInset(edge: .top, spacing: 0) { banners }
-                // Transient results of menu actions (the TUI's toasts) float
-                // over the corner and dismiss themselves.
-                .overlay(alignment: .bottomTrailing) {
-                    ToastOverlay(toasts: appState.toasts) { appState.dismissToast($0) }
-                }
+            VStack(spacing: 0) {
+                panelView(selectedPanel)
+                    // Panels whose content is short (an empty state, a loading
+                    // line) stay pinned under the toolbar instead of floating
+                    // to the middle of the window.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    // Transient results of menu actions (the TUI's toasts)
+                    // float over the corner and dismiss themselves.
+                    .overlay(alignment: .bottomTrailing) {
+                        ToastOverlay(toasts: appState.toasts) { appState.dismissToast($0) }
+                    }
+                // The window's one help button (HIG: one per window, inside
+                // the view, never in the toolbar), for the panel on screen.
+                DocsHelpFooter(DocsLinks.panel(selectedPanel.rawValue))
+            }
+            .navigationTitle(selectedPanel.title)
+            // Banners sit in the layout (not an overlay) so they push the
+            // panel down instead of covering what the person is reading.
+            .safeAreaInset(edge: .top, spacing: 0) { banners }
         }
         // A real (writable) binding so the environment DismissAction works —
         // dismissal is remembered for this launch only, never faked as
@@ -329,6 +334,8 @@ struct MainWindow: View {
                     Link("Release notes", destination: url)
                         .font(.caption)
                 }
+                DocsLearnMoreLink(.upgradeGuide, title: "Upgrade Guide")
+                    .font(.caption)
                 Button { appState.runtimeBannerDismissed = true } label: {
                     Image(systemName: "xmark")
                         .frame(width: 20, height: 20)
@@ -353,6 +360,8 @@ struct MainWindow: View {
                     Link("Release notes", destination: url)
                         .font(.caption)
                 }
+                DocsLearnMoreLink(.upgradeGuide, title: "Upgrade Guide")
+                    .font(.caption)
                 Button { appState.runtimeBannerDismissed = true } label: {
                     Image(systemName: "xmark")
                         .frame(width: 20, height: 20)
@@ -404,6 +413,8 @@ struct MainWindow: View {
                 .font(.callout)
             Button("Reload Config") { appState.reloadConfig() }
                 .controlSize(.small)
+            DocsLearnMoreLink(.gatewayToken)
+                .font(.caption)
         }
         .padding(10)
         .dcFloatingSurface(fallback: Cisco.surfaceOpaque)

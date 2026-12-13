@@ -368,6 +368,13 @@ struct AlertsView: View {
                 }
                 .controlSize(.small)
                 KeyValueGrid(pairs: identityPairs(row))
+                // guardrail/why-blocked: from the alert to the rule that
+                // decided, and how to narrow a false block.
+                HStack(spacing: 14) {
+                    DocsLearnMoreLink(.alertRule, title: "Why Was This Flagged?")
+                    DocsLearnMoreLink(.alertFalseBlock, title: "Fix a False Block")
+                }
+                .font(.caption)
 
                 if case .audit(let event) = row, !event.runtimeFacts.isEmpty {
                     KeyValueGrid(pairs: event.runtimeFacts.map { ($0.label, $0.value) })
@@ -389,7 +396,7 @@ struct AlertsView: View {
                 if !row.details.isEmpty {
                     Divider()
                     DCInspectorSectionTitle("Raw Details")
-                    Text(row.details)
+                    DocsLinkedText(row.details)
                         .font(.system(.caption, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)

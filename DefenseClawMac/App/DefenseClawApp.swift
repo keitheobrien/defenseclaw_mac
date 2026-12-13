@@ -162,11 +162,14 @@ struct DefenseClawApp: App {
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(!appState.installationMutationsAllowed)
             }
+            // HIG Help menu: the app's help first, then a separator and a
+            // short list of additional items.
             CommandGroup(replacing: .help) {
-                Link(
-                    "DefenseClaw Help",
-                    destination: URL(string: "https://cisco-ai-defense.github.io/defenseclaw/docs/")!
-                )
+                Link("DefenseClaw Help", destination: DocsLinks.home.url)
+                Divider()
+                Link("\(appState.selectedPanel.title) Help", destination: DocsLinks.panel(appState.selectedPanel.rawValue).url)
+                Link("Fix Setup Problems", destination: DocsLinks.topic(.setupProblems).url)
+                Link("Known Limits", destination: DocsLinks.topic(.knownLimits).url)
             }
         }
 

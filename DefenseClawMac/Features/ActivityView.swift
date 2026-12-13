@@ -273,6 +273,17 @@ struct ActivityView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 14) {
+                    if let docs = entry.docs {
+                        DocsLearnMoreLink(docs, title: "About This Command")
+                    }
+                    // Exit 3 is the CLI's refusal on a managed computer
+                    // (reference/cli: managed devices and exit code 3).
+                    if entry.exitCode == 3, entry.output.localizedCaseInsensitiveContains("managed") {
+                        DocsLearnMoreLink(.managedRefusal, title: "Why Was This Refused?")
+                    }
+                }
+                .font(.caption)
                 Divider()
                 HStack {
                     Text("Output").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -291,7 +302,9 @@ struct ActivityView: View {
                     .help("Save Output…")
                     .accessibilityLabel("Save command output")
                 }
-                Text(entry.output.isEmpty ? emptyOutputLabel(entry.status) : entry.output)
+                // The runtime's notices often end in a documentation URL;
+                // those (and only those) are clickable.
+                DocsLinkedText(entry.output.isEmpty ? emptyOutputLabel(entry.status) : entry.output)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

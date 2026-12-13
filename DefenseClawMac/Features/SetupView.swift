@@ -682,6 +682,9 @@ struct WizardSheet: View {
             }
             Spacer()
             HStack {
+                // HIG: the sheet's help button sits in the lower corner
+                // opposite its dismissal buttons.
+                DocsHelpButton(DocsLinks.wizard(wizard.id, values: values))
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Review") { phase = .review }
@@ -831,6 +834,7 @@ struct WizardSheet: View {
             })
             Spacer()
             HStack {
+                DocsHelpButton(DocsLinks.wizard(wizard.id, values: values))
                 if !wizard.interactiveOnly {
                     Button("Back") { phase = .form }
                 }
@@ -885,6 +889,7 @@ struct WizardSheet: View {
             .background(Cisco.surfacePanel, in: RoundedRectangle(cornerRadius: 8))
             Spacer()
             HStack {
+                DocsHelpButton(DocsLinks.wizard(wizard.id, values: values))
                 Spacer()
                 Button(phase == .done ? "Close" : "Dismiss") {
                     dismiss()
@@ -1066,6 +1071,8 @@ struct ConfigEditorView: View {
                     Button("Dismiss") { restartQueued = false }
                         .controlSize(.small)
                         .buttonStyle(.borderless)
+                    DocsLearnMoreLink(.restartRequired)
+                        .font(.caption)
                     Spacer()
                 }
                 .padding(8)
@@ -1189,7 +1196,14 @@ struct ConfigEditorView: View {
     private var sectionForm: some View {
         if let section = currentSection {
             VStack(alignment: .leading, spacing: 6) {
-                Text(section.summary).font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(section.summary).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    // One section shows at a time; the panel's help button
+                    // covers the editor, so a section gets an inline link.
+                    DocsLearnMoreLink(DocsLinks.configSection(section.name))
+                        .font(.caption)
+                }
                 if !section.help.isEmpty {
                     Text(section.help).font(.caption2).foregroundStyle(.tertiary)
                 }

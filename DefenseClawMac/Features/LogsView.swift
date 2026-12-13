@@ -308,7 +308,9 @@ struct LogsView: View {
                             }
                             Spacer()
                         }
-                        Text(item.message)
+                        // Gateway notices such as a renamed connector end in
+                        // a documentation URL; only those become links.
+                        DocsLinkedText(item.message)
                             .font(.system(.callout, design: .monospaced))
                             .lineLimit(3)
                             .textSelection(.enabled)
@@ -416,7 +418,7 @@ struct LogsView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 DCInspectorHeader("Event Details", onClose: { selectedRowID = nil })
-                Text(item.message)
+                DocsLinkedText(item.message)
                     .font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

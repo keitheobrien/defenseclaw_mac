@@ -165,6 +165,9 @@ struct FirstRunView: View {
             }
 
             HStack {
+                // HIG: the window's help button, lower corner, opposite the
+                // buttons that finish or leave setup.
+                DocsHelpButton(DocsLinks.topic(.firstRun))
                 Button("Check Again") { checkInstallation() }
                     .disabled(setupInProgress)
                 Button("Continue Without Setup") {
@@ -385,6 +388,8 @@ struct FirstRunView: View {
                 Text("Action — enforce policy on the agents you choose").tag("action")
             }
             .pickerStyle(.radioGroup)
+            DocsLearnMoreLink(.guardrailModes, title: "About Observe and Action")
+                .font(.caption)
             if profile == "action", !detectedConnectors.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Enforce on").font(.callout.weight(.medium))
@@ -425,6 +430,8 @@ struct FirstRunView: View {
                     Text("Action profile only. While the gateway is down: policy = default and permissive allow with a warning, strict blocks; open = allow with a warning; closed = block.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    DocsLearnMoreLink(.failModes, title: "About Fail Modes")
+                        .font(.caption)
                     Toggle("Require human approval", isOn: $humanApproval)
                     if humanApproval {
                         Picker("Approval Minimum Severity", selection: $hiltSeverity) {

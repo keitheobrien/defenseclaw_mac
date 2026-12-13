@@ -53,10 +53,17 @@ struct PoliciesView: View {
             // The view's own status line (PoliciesPanelModel.headline), e.g.
             // which sandbox pack new sandboxes use; the fixed text is the
             // fallback while the catalog loads.
-            Text(catalog?.headline?.nonEmpty ?? (viewID == "policies"
-                 ? "The active policy uses global guardrail levels; inactive policy changes take effect on activation."
-                 : "Levels apply to tool calls, prompts, completions and LLM traffic, including inherited values."))
-                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            HStack(alignment: .firstTextBaseline) {
+                Text(catalog?.headline?.nonEmpty ?? (viewID == "policies"
+                     ? "The active policy uses global guardrail levels; inactive policy changes take effect on activation."
+                     : "Levels apply to tool calls, prompts, completions and LLM traffic, including inherited values."))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer(minLength: 8)
+                if let link = DocsLinks.policyViews[viewID] {
+                    DocsLearnMoreLink(link)
+                        .font(.caption)
+                }
+            }
             if let message = error ?? catalog?.error, !message.isEmpty {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(Cisco.orange).textSelection(.enabled)
@@ -148,8 +155,12 @@ struct PoliciesView: View {
                         // The rule-pack picker's "Custom folder…": a pack
                         // outside the discovered list, validated like the rest.
                         if let template = row.actions.first(where: { $0.customFolder == true }) {
-                            Button("Custom Rule Pack Folder…") { chooseCustomFolder(template) }
-                                .disabled(!appState.installationMutationsAllowed)
+                            HStack {
+                                Button("Custom Rule Pack Folder…") { chooseCustomFolder(template) }
+                                    .disabled(!appState.installationMutationsAllowed)
+                                DocsLearnMoreLink(.customRulePack)
+                                    .font(.caption)
+                            }
                         }
                     }
                     .disabled(running || loading || !current)

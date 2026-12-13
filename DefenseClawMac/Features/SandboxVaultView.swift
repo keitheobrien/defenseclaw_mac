@@ -42,9 +42,14 @@ struct SandboxVaultCard: View {
 
     var body: some View {
         DCCard("Vault (Preview)", systemImage: "key") {
-            Text(SandboxVault.aboutText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline) {
+                Text(SandboxVault.aboutText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                DocsLearnMoreLink(.sandboxVault)
+                    .font(.caption)
+            }
             content
             if let message = store.message {
                 Label(message, systemImage: store.messageFailed ? "exclamationmark.triangle" : "checkmark.circle")

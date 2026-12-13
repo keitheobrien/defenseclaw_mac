@@ -230,10 +230,18 @@ struct AIRuntimeView: View {
             ForEach(Array(snapshot.degradedReasons.enumerated()), id: \.offset) { _, reason in
                 Text(reason).font(.caption2).foregroundStyle(.secondary)
             }
+            if ["degraded", "partial"].contains(snapshot.healthState) {
+                DocsLearnMoreLink(.runtimeGrants, title: "About Host Grants")
+                    .font(.caption2)
+            }
             // Plane D (runtime 1.0.13): the CLI's coverage line
             // (cmd_agent._render_coverage), shown only when the gateway reports it.
             if let visibility = snapshot.runtimeVisibility {
-                Text(visibility.summary).font(.caption2).foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(visibility.summary).font(.caption2).foregroundStyle(.secondary)
+                    DocsLearnMoreLink(.runtimePlaneD)
+                        .font(.caption2)
+                }
             }
             if snapshot.connectionsObserved > 0, snapshot.unattributedShare >= 0.5 {
                 Text("\(Int(snapshot.unattributedShare * 100))% of connections could not be attributed to a process. "
