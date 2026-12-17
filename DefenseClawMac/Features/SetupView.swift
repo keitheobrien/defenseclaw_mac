@@ -125,6 +125,7 @@ struct SetupView: View {
     /// --json`, `setup observability list --json`); nil until they answer.
     @State private var statusCredentials: SetupTaskCatalog.Credentials?
     @State private var statusDestinations: [SetupTaskCatalog.Destination]?
+    @State private var latestProbe: UUID?
 
     /// What each task is rated from (setup_catalog.task_status): config.yaml,
     /// the configured connector set, gateway reachability and the probes.
@@ -136,7 +137,11 @@ struct SetupView: View {
             activeConnectors: config.connectors.isEmpty ? (single.isEmpty ? [] : [single]) : config.connectors,
             gatewayReachable: appState.gatewayReachable,
             credentials: statusCredentials,
-            destinations: statusDestinations
+            destinations: statusDestinations,
+            failingExports: Set(appState.health.observabilityRows.filter {
+                $0.target != "audit_sinks" && ($0.state.lowercased() == "failing" || $0.circuit.lowercased() == "open")
+            }.map(\.name)),
+            restartPending: appState.configRestartPending != nil
         )
     }
 
@@ -144,19 +149,55 @@ struct SetupView: View {
     /// the Setup panel opens. Both are listings (no values, nothing written)
     /// and run unrecorded, like the config catalog dump.
     private func loadTaskStatusProbes() async {
+        let probe = UUID()
+        latestProbe = probe
         let generation = appState.installationGeneration
         let cli = appState.cli
         async let keys = cli.run(arguments: ["keys", "list", "--json"], mutation: false)
         async let plan = cli.run(arguments: ["setup", "observability", "list", "--json"], mutation: false)
         let (keysResult, planResult) = await (keys, plan)
-        guard generation == appState.installationGeneration else { return }
-        if keysResult.succeeded, let parsed = SetupTaskCatalog.credentials(fromKeysList: keysResult.output) {
+        guard generation == appState.installationGeneration, latestProbe == probe, !Task.isCancelled else { return }
+        if keysResult.succeeded, !keysResult.outputTruncated, let parsed = SetupTaskCatalog.credentials(fromKeysList: keysResult.output) {
             statusCredentials = parsed
         } else {
             statusCredentials = .init(error: "keys list --json failed")
         }
-        statusDestinations = planResult.succeeded
+        statusDestinations = planResult.succeeded && !planResult.outputTruncated
             ? SetupTaskCatalog.destinations(fromObservabilityList: planResult.output) : nil
+    }
+
+    @ViewBuilder
+    private var setupDetails: some View {
+        if let credentials = statusCredentials, !credentials.entries.isEmpty {
+            DisclosureGroup("Credential status (\(credentials.rows))") {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
+                    ForEach(Array(credentials.entries.enumerated()), id: \.offset) { _, entry in
+                        GridRow {
+                            Text(entry.name).font(.system(.caption, design: .monospaced))
+                            Text(entry.requirement.replacingOccurrences(of: "_", with: " ").capitalized)
+                            Text(entry.configured ? "Set" : "Unset")
+                                .foregroundStyle(!entry.configured && entry.requirement == "required" ? Cisco.orange : Color.secondary)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                DocsLearnMoreLink(DocsLinks.wizard("credentials"), title: "How credentials are stored")
+            }
+        }
+        if let destinations = statusDestinations, !destinations.isEmpty {
+            DisclosureGroup("Telemetry destinations (\(destinations.count))") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Redaction controls which details leave this Mac. Mixed destinations can send some data unchanged.")
+                    ForEach(Array(destinations.enumerated()), id: \.offset) { _, destination in
+                        HStack {
+                            Text(destination.name).bold()
+                            Text(destination.enabled ? "Enabled" : "Disabled")
+                            Text(destination.redaction.isEmpty ? "Redaction unknown" : destination.redaction)
+                        }
+                    }
+                    DocsLearnMoreLink(DocsLinks.wizard("observability"), title: "Review telemetry exports")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
     private func statusColor(_ status: SetupTaskStatus) -> Color {
@@ -237,7 +278,7 @@ struct SetupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(12)
-            .frame(height: 108)
+            .frame(minHeight: 108)
             .background(Cisco.surfacePanel, in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
@@ -256,6 +297,22 @@ struct SetupView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Cisco.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
+                ForEach(SetupTaskCatalog.readinessProblems(inputs), id: \.title) { problem in
+                    HStack(alignment: .firstTextBaseline) {
+                        Label(problem.title, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(Cisco.orange)
+                        Text(problem.detail).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        switch problem.title {
+                        case "Restart Pending": DocsLearnMoreLink(.restartRequired, title: "Restart guide")
+                        case "Registry / Asset Policy": DocsLearnMoreLink(DocsLinks.panel("registries"), title: "Registry guide")
+                        case "Required Credentials": DocsLearnMoreLink(DocsLinks.wizard("credentials"), title: "Credential guide")
+                        case "Telemetry": DocsLearnMoreLink(DocsLinks.wizard("observability"), title: "Export guide")
+                        default: DocsLearnMoreLink(.setupProblems, title: "Troubleshoot")
+                        }
+                    }.font(.callout)
+                }
+                setupDetails.font(.callout)
                 if !wizardSearch.isEmpty, wizardGroups.isEmpty {
                     Text("No setup areas match “\(wizardSearch)”.")
                         .font(.callout)
@@ -302,7 +359,7 @@ struct SetupView: View {
 
                 Text("Config Editor").font(.title3.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("Typed, sectioned config.yaml editor generated from the installed runtime's own catalog — new runtime settings appear here automatically. Changes are diff-reviewed, saved through the runtime's config writer, and queue a gateway restart.")
+                Text("Typed, sectioned config.yaml editor generated from the installed runtime's own catalog — new runtime settings appear here automatically. Changes are diff-reviewed, saved through the runtime's config writer, and flagged when a gateway restart is needed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ConfigEditorView()
@@ -310,7 +367,11 @@ struct SetupView: View {
             .padding(16)
         }
         .searchable(text: $wizardSearch, prompt: "Search setup areas")
-        .task { await loadTaskStatusProbes() }
+        .task(id: appState.installationGeneration) {
+            statusCredentials = nil
+            statusDestinations = nil
+            await loadTaskStatusProbes()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in
             Task { await loadTaskStatusProbes() }
         }
@@ -988,7 +1049,7 @@ struct ConfigEditorView: View {
     @State private var showDiff = false
     @State private var status: String?
     @State private var statusOK = true
-    @State private var restartQueued = false
+    @State private var dismissedRestart: UUID?
     @State private var saving = false
     /// Sections dumped from the installed runtime's own catalog — new
     /// runtime features appear here on upgrade with no Mac code changes.
@@ -1059,7 +1120,7 @@ struct ConfigEditorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if restartQueued {
+            if let pending = appState.configRestartPending, pending != dismissedRestart {
                 HStack(spacing: 8) {
                     Label("Config saved — restart queued. Changes take effect after the gateway restarts.",
                           systemImage: "clock.arrow.circlepath")
@@ -1068,7 +1129,7 @@ struct ConfigEditorView: View {
                     Button("Restart Gateway Now") { restartGateway() }
                         .controlSize(.small)
                         .disabled(!appState.installationMutationsAllowed)
-                    Button("Dismiss") { restartQueued = false }
+                    Button("Dismiss") { dismissedRestart = pending }
                         .controlSize(.small)
                         .buttonStyle(.borderless)
                     DocsLearnMoreLink(.restartRequired)
@@ -1465,6 +1526,7 @@ struct ConfigEditorView: View {
             return
         }
         saving = true
+        let generation = appState.installationGeneration
         let queuesRestart = saveQueuesRestart
         let secureClient = OperatorAssetLists.read(raw: appState.config.raw).secureClient
         let payload = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.after) })
@@ -1488,6 +1550,7 @@ struct ConfigEditorView: View {
             )
             saving = false
             showDiff = false
+            guard generation == appState.installationGeneration else { return }
             if result.succeeded {
                 // The runtime names the saved keys the gateway reads only at
                 // start (WriteResult.restart_required); the app's own list
@@ -1497,10 +1560,11 @@ struct ConfigEditorView: View {
                     outcome: outcome, secureClient: secureClient, predicted: queuesRestart
                 )
                 status = "Saved \(entries.count) change\(entries.count == 1 ? "" : "s")"
-                    + (restart ? "; restart queued." : "; the gateway applies them without a restart.")
+                    + (restart || appState.configRestartPending != nil
+                        ? ". Gateway restart pending." : ". The gateway applies them without a restart.")
                     + (outcome?.auditRecorded == false ? " The audit event was not recorded (is the gateway running?)." : "")
                 statusOK = true
-                restartQueued = restart
+                if restart { appState.configRestartPending = UUID() }
                 clearedSecrets = []
                 appState.reloadConfig()
                 loadCatalog()
@@ -1529,7 +1593,6 @@ struct ConfigEditorView: View {
                 successEffects: ["Gateway restarted with the saved config"],
                 refreshOnSuccess: true
             )
-            restartQueued = false
         }
     }
 }

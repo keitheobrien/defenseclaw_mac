@@ -55,6 +55,11 @@ struct ConnectorInventoryCompatibilityTests {
         let result = RuntimeV1Inventory.agentRows(#"{"identities":[{"agent_id":"agent-1","connector":"codex","user_id":"fixture","sessions_seen":3}],"total":20,"next_cursor":"next"}"#)
         expect(result?.items.first?.name == "agent-1" && result?.items.first?.connector == "codex", "stable agent ids retain connector scope")
         expect(result?.note.contains("1 of 20") == true, "bounded identity lists disclose omitted rows")
+        expect(result?.partial == true, "truncated identities mark Agents and the total as partial")
+        let cursor = RuntimeV1Inventory.agentRows(#"{"identities":[{"agent_id":"a"}],"next_cursor":"more"}"#)
+        expect(cursor?.partial == true && cursor?.note.contains("+") == true, "a cursor without a total means more rows")
+        let duplicate = RuntimeV1Inventory.agentRows(#"{"identities":[{"agent_id":"a"},{"agent_id":"a"}],"total":2}"#)
+        expect(duplicate?.partial == false, "normalizing duplicate roots does not imply a truncated page")
         expect(RuntimeV1Inventory.agentRows("not JSON") == nil, "malformed identities are not empty success")
         expect(RuntimeV1Inventory.agentRows(#"{"identities":[]}"#)?.items.isEmpty == true, "empty valid identity inventory is accepted")
         // Runtime 1.0.13: one row per agent and claimed config root

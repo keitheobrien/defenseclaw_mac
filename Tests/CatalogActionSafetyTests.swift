@@ -250,6 +250,16 @@ struct CatalogActionSafetyTests {
                "MCP command and repair step")
         expect(value(mcpRows, "Scan") == nil && value(mcpRows, "Last scan error") == "timeout" && value(mcpRows, "Verdict") == nil,
                "an unscanned MCP shows its failed scan, and a verdict equal to the status is not repeated")
+        var configured = mcp
+        configured.status = "allowed"
+        let unset = CatalogActions.mcps(configured).first { $0.verb == "unset" }
+        expect(unset?.detail.contains("config.toml") == true, "Codex removal names the affected configuration")
+        for connector in ["amp", "kiro", "zeptoclaw"] {
+            configured.connector = connector
+            expect(!CatalogActions.mcps(configured).contains { $0.verb == "unset" }
+                   && value(CatalogDetail.mcp(configured), "Unset")?.contains("Read-only") == true,
+                   "read-only MCP configuration has guidance instead of a removal command")
+        }
         let remote = MCPItem(name: "wiki", transport: "http", endpoint: "https://mcp.example.test/mcp", version: "", enabled: true)
         expect(value(CatalogDetail.mcp(remote), "URL") == "https://mcp.example.test/mcp", "a URL server is labelled URL")
 

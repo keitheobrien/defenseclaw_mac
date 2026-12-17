@@ -37,13 +37,16 @@ struct SandboxLaunchSheet: View {
     /// Why every run works on a copy (the gateway's compute driver mounts
     /// no host folders): the copy box is then ticked and locked.
     let copyOnlyNote: String
+    let reviewRemoval: (SandboxRow) -> Void
 
     @State private var values: SandboxLaunchValues
     @State private var pickedBackend: String
     @State private var generation: Int?
     @State private var notice = ""
 
-    init(choices: [SandboxHarness], backends: [String], defaultFolder: String, copyOnlyNote: String) {
+    init(choices: [SandboxHarness], backends: [String], defaultFolder: String, copyOnlyNote: String,
+         reviewRemoval: @escaping (SandboxRow) -> Void) {
+        self.reviewRemoval = reviewRemoval
         self.choices = choices
         self.backends = backends
         self.copyOnlyNote = copyOnlyNote
@@ -92,9 +95,7 @@ struct SandboxLaunchSheet: View {
         }
         if case .failure(let error) = built { return error.sentence }
         if let holder = mountHolder {
-            return "\(holder.name) already mounts this folder live: \(holder.project) takes one live mount (two would each "
-                + "undo the other's work). Work on a copy here, connect \(holder.name) instead "
-                + "(defenseclaw sandbox connect \(holder.name)), or delete it first."
+            return "\(holder.name) already mounts this folder. Only one sandbox can edit it live."
         }
         return ""
     }
@@ -113,6 +114,19 @@ struct SandboxLaunchSheet: View {
                     .font(.callout).foregroundStyle(Cisco.orange).textSelection(.enabled)
             }
             if !choices.isEmpty { form }
+            if let holder = mountHolder {
+                HStack {
+                    Button("Work on a copy") { values.copy = true }
+                    Button("Copy connect command") { copyCommand(connecting: holder.name) }
+                        .disabled(!SandboxCommands.validName(holder.name))
+                    Button("Delete existing sandbox…", role: .destructive) {
+                        reviewRemoval(holder)
+                        dismiss()
+                    }
+                    .disabled(!SandboxCommands.validName(holder.name))
+                }
+                .disabled(!selectionCurrent || !appState.sandboxActionsAvailable)
+            }
             if case .success(let launch) = built, mountHolder == nil, !choices.isEmpty {
                 Text(launch.terminalCommand(quote: ShellQuoting.quote))
                     .font(.caption.monospaced())
@@ -164,6 +178,12 @@ struct SandboxLaunchSheet: View {
             if !copyOnlyNote.isEmpty {
                 Text(copyOnlyNote).font(.caption).foregroundStyle(.secondary)
             }
+            HStack(alignment: .firstTextBaseline) {
+                Text(effective.copy
+                     ? "Changes stay in the copy until you bring them back."
+                     : "A live mount lets the agent edit the original files immediately.")
+                DocsLearnMoreLink(.sandboxFirstSession, title: "How file changes work")
+            }.font(.caption)
             Toggle("Keep the harness's own permission prompts (--safe)", isOn: $values.safe)
         }
     }
@@ -182,8 +202,9 @@ struct SandboxLaunchSheet: View {
     /// RuntimeFeatureActionSheet does for its terminal actions: the located
     /// CLI with its DEFENSECLAW_HOME and DEFENSECLAW_CONFIG, after `cd` to
     /// the project folder. Every word is shell-quoted; nothing is executed.
-    private func copyCommand() {
-        guard problem.isEmpty, selectionCurrent, appState.installationMutationsAllowed,
+    private func copyCommand(connecting name: String? = nil) {
+        guard selectionCurrent, appState.installationMutationsAllowed,
+              name == nil ? problem.isEmpty : appState.sandboxActionsAvailable,
               case .success(let launch) = built else { return }
         let context = appState.installationContext
         let capturedGeneration = appState.installationGeneration
@@ -195,6 +216,13 @@ struct SandboxLaunchSheet: View {
                 return
             }
             let program = ["env", "DEFENSECLAW_HOME=\(context.homeRoot.path)", "DEFENSECLAW_CONFIG=\(context.configURL.path)", binary]
+            if let name {
+                guard mountHolder?.name == name, SandboxCommands.validName(name), appState.sandboxActionsAvailable else { return }
+                copyToPasteboard((program + ["sandbox", "connect", name]).map(ShellQuoting.quote).joined(separator: " "))
+                notice = "Paste in Terminal to resume \(name)."
+                return
+            }
+            guard problem.isEmpty, appState.installationMutationsAllowed else { return }
             copyToPasteboard(launch.terminalCommand(program: program, quote: ShellQuoting.quote))
             notice = "Copied for the selected installation. Paste it in Terminal; the harness gets that terminal, "
                 + "and the sandbox appears here once it starts."

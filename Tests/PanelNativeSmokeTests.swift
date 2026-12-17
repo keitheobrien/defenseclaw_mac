@@ -54,8 +54,11 @@ struct PanelNativeSmokeTests {
         func show(_ name: String, _ view: AnyView) async {
             let content = name.hasPrefix("inspection-")
                 ? AnyView(ScrollView { view.frame(maxWidth: .infinity, alignment: .leading).padding(12) }) : view
-            let host = NSHostingView(rootView: content.environment(state))
+            let host = NSHostingView(rootView: content.environment(state).background(Color(nsColor: .windowBackgroundColor)))
             window.contentView = host
+            if PanelID(rawValue: name) != nil {
+                window.setContentSize(NSSize(width: 1180, height: 800))
+            }
             window.title = "Parity fixture: " + name
             window.makeKeyAndOrderFront(nil)
             try? await Task.sleep(for: .seconds(2))
@@ -442,7 +445,7 @@ struct PanelNativeSmokeTests {
                 app.terminate(nil)
                 return
             }
-            state.installedRuntimeVersion = "1.0.0"
+            state.installedRuntimeVersion = "1.0.13"
             await state.refreshAlerts()
             let panels: [(PanelID, AnyView)] = [
                 (.overview, AnyView(OverviewView())), (.alerts, AnyView(AlertsView())),
@@ -452,6 +455,8 @@ struct PanelNativeSmokeTests {
                 (.tools, AnyView(ToolsView())), (.policies, AnyView(PoliciesView())),
                 (.sandboxes, AnyView(SandboxesView())), (.inventory, AnyView(InventoryView())),
                 (.aiDiscovery, AnyView(AIDiscoveryView())), (.aiRuntime, AnyView(AIRuntimeView())),
+                (.routing, AnyView(RuntimeFeaturesView(area: .routing))),
+                (.substrate, AnyView(RuntimeFeaturesView(area: .substrate))),
                 (.registries, AnyView(RegistriesView())), (.setup, AnyView(SetupView()))
             ]
             for (panel, view) in panels {
@@ -460,12 +465,22 @@ struct PanelNativeSmokeTests {
             }
             let discovery = try! await state.gateway.aiUsage()
             precondition(discovery.modelRows.count == 1, "fixture model must be separate from product rows")
+            precondition(discovery.signals.contains { $0.claudeDesktopSummary.contains("Cowork unknown") },
+                         "the gateway fixture must preserve unknown Cowork status")
             await show("inventory-ide", AnyView(InventoryView(initialCategory: .idePlugins)))
             await show("inventory-identities", AnyView(InventoryView(initialCategory: .agents)))
             await show("models", AnyView(LocalModelsView(models: discovery.modelRows, search: "")))
             state.selectedPanel = .sandboxes
             await state.refreshSandboxes()
             precondition(!state.sandbox.sandboxes.isEmpty, "fixture must supply a sandbox")
+            let folder = state.sandbox.sandboxes[0].project
+            state.sandbox.sandboxes[0].workdirMode = "mount"
+            precondition(state.sandbox.liveMountHolder(folder: folder) != nil)
+            await show("sandbox-conflict", AnyView(SandboxLaunchSheet(
+                choices: SandboxHarness.choices(configured: ["codex"]), backends: [],
+                defaultFolder: folder, copyOnlyNote: "", reviewRemoval: { _ in fatalError("render only") }
+            )))
+            await state.refreshSandboxes()
             await state.unblockSandboxDestination(host: "example.invalid", sandbox: "fixture-codex", always: false)
             let fixture = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DEFENSECLAW_HOME"]!)
             try! Data().write(to: fixture.appendingPathComponent("offline"))

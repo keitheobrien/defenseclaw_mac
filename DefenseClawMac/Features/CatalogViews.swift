@@ -679,6 +679,9 @@ private struct CatalogCommandSheet: View {
             }
 
             Text(invocation.detail).font(.callout).foregroundStyle(.secondary)
+            if invocation.arguments.starts(with: ["mcp", "unset"]) {
+                DocsLearnMoreLink(.mcpServers, title: "Where MCP servers are configured")
+            }
             Text(invocation.displayCommand)
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)

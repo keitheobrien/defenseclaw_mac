@@ -611,6 +611,28 @@ extension SetupDefinitionsParityTests {
         let azure = yaml(["claw": ["mode": "codex"], "llm": ["provider": "azure", "model": "gpt", "azure": ["endpoint": "https://x.openai.azure.com"]]])
         expect(status("llm", azure) == "✓ azure/gpt", "an Azure endpoint stands in for a region")
         // Gateway reachability is the gateway task's, nobody else's.
+        let saved = UUID()
+        func clears(_ pending: UUID?, _ success: Bool, _ args: [String]) -> Bool {
+            SetupTaskCatalog.clearsRestart(pending: pending, startedWith: saved, succeeded: success,
+                                           binary: "defenseclaw-gateway", arguments: args)
+        }
+        expect(clears(saved, true, ["restart"]), "a completed restart acknowledges its save")
+        expect(!clears(saved, false, ["restart"]) && !clears(UUID(), true, ["restart"])
+               && !clears(saved, true, ["status"]), "failed, stale, and unrelated commands keep the reminder")
+        var checks = SetupTaskCatalog.Inputs(raw: yaml([
+            "asset_policy": ["enabled": true, "mcp": ["registry_required": true, "registry": []]]
+        ]), gatewayReachable: true, destinations: [
+            .init(name: "export", enabled: true), .init(name: "off"), .init(name: "local", enabled: true, generated: true)
+        ], failingExports: ["local", "off", "export"], restartPending: true)
+        expect(SetupTaskCatalog.status(for: "registries", checks)?.state == .attention, "required registry has no promoted entries")
+        expect(SetupTaskCatalog.status(for: "gateway", checks)?.state == .attention, "saved changes need restart")
+        expect(SetupTaskCatalog.problems(for: "observability", checks).first?.detail.contains("1 export failing") == true,
+               "only enabled non-generated exports count")
+        checks.raw = hookOnly
+        checks.restartPending = false
+        checks.gatewayReachable = false
+        expect(SetupTaskCatalog.problems(for: "observability", checks).isEmpty, "ignore stale export health")
+        expect(SetupTaskCatalog.problems(for: "registries", checks).isEmpty, "disabled policy does not require registries")
         let down = SetupTaskCatalog.Inputs(raw: hookOnly, gatewayReachable: false)
         expect(SetupTaskCatalog.problems(for: "gateway", down).map(\.fix) == ["defenseclaw-gateway start"]
                && SetupTaskCatalog.problems(for: "guardrail", down).isEmpty, "check owners")
@@ -621,7 +643,11 @@ extension SetupDefinitionsParityTests {
          {"env_name": "CISCO_AI_DEFENSE_API_KEY", "requirement": "required", "set": true}]
         """
         let credentials = SetupTaskCatalog.credentials(fromKeysList: "warning: noise\n" + keys)!
-        expect(credentials == .init(rows: 3, missingRequired: ["DEFENSECLAW_LLM_KEY"]), "required and unset rows are missing")
+        expect(credentials.rows == 3 && credentials.missingRequired == ["DEFENSECLAW_LLM_KEY"], "required and unset rows are missing")
+        let alternate = SetupTaskCatalog.credentials(fromKeysList: #"[{"EnvName":"TEST_KEY","Set":true,"Requirement":"OPTIONAL","value":"never_display"}]"#)
+        expect(alternate?.entries.first == .init(name: "TEST_KEY", requirement: "optional", configured: true),
+               "older key spellings project only status metadata")
+        expect(SetupTaskCatalog.credentials(fromKeysList: #"[{"env_name":"bad name"}]"#) == nil, "reject invalid key names")
         expect(status("credentials", hookOnly, credentials: credentials) == "! 1 missing", "missing keys need attention")
         expect(status("credentials", hookOnly, credentials: .init(rows: 3)) == "✓ none missing", "all set")
         expect(status("credentials", hookOnly, credentials: .init(error: "boom")) == "! couldn't list keys", "a failed listing")
@@ -629,10 +655,11 @@ extension SetupDefinitionsParityTests {
         // The observability plan.
         let plan = SetupTaskCatalog.destinations(fromObservabilityList: """
         [{"name": "local-sqlite", "kind": "sqlite", "enabled": true, "generated": true},
-         {"name": "o11y", "kind": "otlp", "preset": "splunk-o11y", "enabled": true, "generated": false},
+         {"name": "o11y", "kind": "otlp", "redaction": "unredacted (none)", "preset": "splunk-o11y", "enabled": true, "generated": false},
          {"name": "hec", "kind": "splunk_hec", "enabled": true, "generated": false},
          {"name": "lab", "kind": "otlp", "preset": "local-otlp", "enabled": false, "generated": false}]
         """)!
+        expect(plan[1].redaction == "unredacted (none)", "destination redaction comes from the runtime")
         expect(plan.count == 4 && plan[1].preset == "splunk-o11y" && plan[0].generated, "the plan's rows")
         expect(status("observability", hookOnly, destinations: plan) == "✓ 2 exports + local", "exports beside the built-in store")
         expect(status("splunk", hookOnly, destinations: plan) == "✓ 2 destinations", "Splunk destinations by kind or preset")

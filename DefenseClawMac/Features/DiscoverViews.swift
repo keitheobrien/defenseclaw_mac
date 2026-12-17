@@ -45,6 +45,7 @@ struct InventoryView: View {
     @State private var lastScan: Date?
     /// The IDE plugin inventory stopped at its bound (the tab reads "N+").
     @State private var idePluginsPartial = false
+    @State private var agentsPartial = false
     /// The TUI's fast scope (`o`): the next scan covers skills, plugins and
     /// MCP servers only (inventory_state.toggle_fast_scan).
     @State private var fastScan = false
@@ -115,7 +116,7 @@ struct InventoryView: View {
                     Text("Summary").tag("Summary")
                     ForEach(InventoryCategory.allCases) { category in
                         let count = scopedItems.filter { $0.category == category }.count
-                        Text("\(category.rawValue) (\(count)\(category == .idePlugins && idePluginsPartial ? "+" : ""))")
+                        Text("\(category.rawValue) (\(count)\((category == .idePlugins && idePluginsPartial) || (category == .agents && agentsPartial) ? "+" : ""))")
                             .tag(category.rawValue)
                     }
                 }
@@ -133,6 +134,13 @@ struct InventoryView: View {
                     }
                     Spacer()
                     if scanning { ProgressView().controlSize(.small) }
+                    DocsLearnMoreLink(DocsLinks.panel("inventory"), title: "What the scan includes")
+                        .font(.caption)
+                }
+                if category == .agents {
+                    Text("Observed agents have appeared in gateway activity. A claimed root is the configuration path an agent reports. One agent can report several paths.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(10)
@@ -160,6 +168,8 @@ struct InventoryView: View {
                     systemImage: "shippingbox"
                 )
                 .frame(maxHeight: .infinity)
+            } else if category == .agents {
+                agentTable
             } else {
                 Table(filtered, selection: $selectedID) {
                     TableColumn("Name", value: \.name)
@@ -234,10 +244,26 @@ struct InventoryView: View {
         .onReceive(NotificationCenter.default.publisher(for: .dcRefreshPanel)) { _ in scan() }
     }
 
+    private var agentTable: some View {
+        Table(filtered, selection: $selectedID) {
+            TableColumn("Agent", value: \.name)
+            TableColumn("Connector", value: \.connector)
+            TableColumn("User / Detail", value: \.detail)
+            TableColumn("Workspace / Source", value: \.path)
+            TableColumn("Sessions") { item in
+                Text(item.fields.first { $0.label == "Sessions Seen" }?.value ?? "—")
+            }.width(70)
+            TableColumn("Last seen") { item in
+                Text(item.fields.first { $0.label == "Last Seen" }?.value ?? "—")
+            }
+            TableColumn("Status", value: \.status)
+        }
+    }
+
     private var summaryView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                StatCard(title: "Total Items", value: "\(scopedItems.count)", tint: Cisco.blue)
+                StatCard(title: "Total Items", value: "\(scopedItems.count)\(agentsPartial || idePluginsPartial ? "+" : "")", tint: Cisco.blue)
                 StatCard(title: "Tools", value: "\(scopedItems.filter { $0.category == .tools }.count)", tint: Cisco.green)
                 StatCard(title: "Connectors", value: "\(scopedSummaries.count)", tint: .secondary)
                 StatCard(title: "Errors", value: "\(scopedSummaries.reduce(0) { $0 + $1.errors })",
@@ -370,8 +396,10 @@ struct InventoryView: View {
                 arguments: ["agent", "identities", "--json", "--limit", "1000"], mutation: false,
                 category: "info", origin: "Inventory")
             guard generation == appState.installationGeneration else { return }
+            agentsPartial = false
             if identityResult.succeeded, !identityResult.outputTruncated, let identity = RuntimeV1Inventory.agentRows(identityResult.output) {
                 items += identity.items
+                agentsPartial = identity.partial
                 if !identity.note.isEmpty { warning = [warning, identity.note].compactMap { $0 }.joined(separator: "\n") }
             } else {
                 warning = [warning, "Agent identity inventory is unavailable from the selected runtime."].compactMap { $0 }.joined(separator: "\n")
@@ -891,6 +919,10 @@ struct AIDiscoveryView: View {
             }
             if !detector.isEmpty {
                 Text(detector).font(.caption2).foregroundStyle(.secondary)
+            }
+            if !signal.claudeDesktopSummary.isEmpty {
+                Text("Claude Desktop · \(signal.claudeDesktopSummary)").font(.caption).textSelection(.enabled)
+                DocsLearnMoreLink(.claudeDesktop, title: "How Cowork is detected").font(.caption)
             }
             if let model = signal.model {
                 Text(AIDiscoveryGrouping.modelDetail(model))

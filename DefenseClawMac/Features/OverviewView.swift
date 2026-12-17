@@ -39,6 +39,8 @@ struct OverviewView: View {
     /// Runtime-computed Overview lines (admission overrides summary, storage
     /// policy), re-read when the selected installation or its config changes.
     @State private var runtimeSummary: RuntimeOverviewSummary.Result?
+    @State private var runtimeCoverage: AIRuntimeSnapshot?
+    @State private var coverageGeneration: Int?
     /// The desktop-notifications flip waiting for its confirmation (the
     /// state it would turn the toaster to).
     @State private var pendingNotificationsState: Bool?
@@ -66,6 +68,7 @@ struct OverviewView: View {
                 statusHeader
                 noticesCard
                 enforcementTilesCard
+                runtimeCoverageCard
                 if !overviewConnectorRows.isEmpty { connectorCard }
                 HStack(alignment: .top, spacing: 14) {
                     servicesCard
@@ -126,6 +129,18 @@ struct OverviewView: View {
             }
         }
         .task { refresh() }
+        .task(id: "\(appState.installationGeneration)/\(appState.gatewayReachable)/\(appState.health.fetchedAt.timeIntervalSince1970)") {
+            let generation = appState.installationGeneration
+            guard appState.gatewayReachable else {
+                runtimeCoverage = nil
+                coverageGeneration = nil
+                return
+            }
+            let snapshot = try? await appState.gateway.aiRuntime()
+            guard !Task.isCancelled, generation == appState.installationGeneration, appState.gatewayReachable else { return }
+            runtimeCoverage = snapshot
+            coverageGeneration = generation
+        }
         .task(id: appState.health.fetchedAt) { await loadData() } // pulse-fed
         .task(id: "\(appState.installationGeneration)/\(appState.configDiskGeneration)") { await loadRuntimeSummary() }
         .onChange(of: appState.connectorFilter, initial: true) { _, newValue in
@@ -236,10 +251,46 @@ struct OverviewView: View {
     }
 
     @ViewBuilder
+    private var runtimeCoverageCard: some View {
+        if appState.gatewayReachable, coverageGeneration == appState.installationGeneration {
+            DCCard("Runtime coverage", systemImage: "waveform.path.ecg") {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let snapshot = runtimeCoverage {
+                            HStack {
+                                Text(snapshot.healthLabel).font(.caption.bold())
+                                Text(snapshot.coverageExplanation)
+                            }
+                            if snapshot.enabled, let polled = snapshot.scannedAt {
+                                Text("\(snapshot.findings.count) findings · \(snapshot.coverageSummary) · polled \(DCDates.relative(polled))")
+                                    .foregroundStyle(.secondary)
+                                Text(snapshot.planes.map { "\($0.name) · \($0.badge)" }.joined(separator: "    "))
+                                    .foregroundStyle(.secondary)
+                                ForEach(snapshot.findings.prefix(3)) { finding in
+                                    Text("\(finding.severity.uppercased()) · \(finding.process) (\(finding.pid)) · \(finding.providerSummary)")
+                                        .lineLimit(1)
+                                }
+                                if snapshot.needsInventoryScan {
+                                    Button("Open AI Discovery to match findings") { appState.selectedPanel = .aiDiscovery }
+                                }
+                            }
+                        } else {
+                            Text("The gateway did not return runtime coverage. Open Runtime for details.")
+                        }
+                        DocsLearnMoreLink(.runtimeCoverage, title: "How coverage works")
+                    }.font(.callout)
+                    Spacer()
+                    Button("Open Runtime") { appState.selectedPanel = .aiRuntime }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func noticeActionButton(_ action: OverviewNotice.Action) -> some View {
         switch action {
         case .startGateway:
-            Button(gatewayActionTitle("Start")) { runGatewayLifecycle("start") }
+            Button(gatewayActionTitle("Start") + "…") { appState.requestGatewayAction(.start) }
                 .disabled(!appState.installationMutationsAllowed || appState.gatewayStartupInProgress)
         case .openSetup:
             Button("Open Setup") { appState.selectedPanel = .setup }
@@ -315,9 +366,9 @@ struct OverviewView: View {
         let locked = !appState.installationMutationsAllowed || appState.gatewayStartupInProgress
         if appState.gatewayReachable {
             Menu("Gateway") {
-                Button(gatewayActionTitle("Restart")) { runGatewayLifecycle("restart") }
+                Button(gatewayActionTitle("Restart") + "…") { appState.requestGatewayAction(.restart) }
                     .disabled(locked)
-                Button(gatewayActionTitle("Stop") + "…") { appState.requestGatewayStop() }
+                Button(gatewayActionTitle("Stop") + "…") { appState.requestGatewayAction(.stop) }
                     .disabled(locked)
                 Divider()
                 Button("Gateway Status") {
@@ -334,7 +385,7 @@ struct OverviewView: View {
             }
             .fixedSize()
         } else {
-            Button(gatewayActionTitle("Start")) { runGatewayLifecycle("start") }
+            Button(gatewayActionTitle("Start") + "…") { appState.requestGatewayAction(.start) }
                 .buttonStyle(.borderedProminent)
                 .disabled(locked)
         }
@@ -510,8 +561,8 @@ struct OverviewView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
-                        Button(gatewayActionTitle("Start")) {
-                            runGatewayLifecycle("start")
+                        Button(gatewayActionTitle("Start") + "…") {
+                            appState.requestGatewayAction(.start)
                         }
                         .controlSize(.small)
                         .disabled(!appState.installationMutationsAllowed)
@@ -1508,10 +1559,6 @@ struct OverviewView: View {
 
     private func gatewayActionTitle(_ action: String) -> String {
         gatewayAdministratorMode ? "\(action) Gateway as Administrator" : "\(action) Gateway"
-    }
-
-    private func runGatewayLifecycle(_ action: String) {
-        appState.runGatewayLifecycle(action)
     }
 
     private func runOverviewCommand(

@@ -104,11 +104,11 @@ struct DefenseClawApp: App {
                 }
             }
             CommandMenu("Gateway") {
-                Button(AppState.gatewayActionTitle("Start")) { appState.runGatewayLifecycle("start") }
+                Button(AppState.gatewayActionTitle("Start") + "…") { appState.requestGatewayAction(.start) }
                     .disabled(appState.gatewayReachable || gatewayControlsLocked)
-                Button(AppState.gatewayActionTitle("Restart")) { appState.runGatewayLifecycle("restart") }
+                Button(AppState.gatewayActionTitle("Restart") + "…") { appState.requestGatewayAction(.restart) }
                     .disabled(!appState.gatewayReachable || gatewayControlsLocked)
-                Button(AppState.gatewayActionTitle("Stop") + "…") { appState.requestGatewayStop() }
+                Button(AppState.gatewayActionTitle("Stop") + "…") { appState.requestGatewayAction(.stop) }
                     .disabled(!appState.gatewayReachable || gatewayControlsLocked)
                 Divider()
                 Button("Gateway Settings…") {

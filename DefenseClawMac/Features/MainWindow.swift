@@ -71,20 +71,30 @@ struct MainWindow: View {
                 .environment(appState)
         }
         .confirmationDialog(
-            "Stop the gateway?",
+            "\(appState.pendingGatewayAction?.rawValue.capitalized ?? "Manage") the gateway?",
             isPresented: Binding(
-                get: { appState.gatewayStopConfirmationPresented },
-                set: { appState.gatewayStopConfirmationPresented = $0 }
+                get: { appState.pendingGatewayAction != nil },
+                set: { if !$0 { appState.pendingGatewayAction = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button(AppState.gatewayActionTitle("Stop"), role: .destructive) {
-                appState.runGatewayLifecycle("stop")
+            titleVisibility: .visible,
+            presenting: appState.pendingGatewayAction
+        ) { action in
+            Button(AppState.gatewayActionTitle(action.rawValue.capitalized),
+                   role: action == .stop ? .destructive : nil) {
+                appState.runGatewayLifecycle(action.rawValue)
             }
-            .disabled(!appState.installationMutationsAllowed || appState.gatewayStartupInProgress)
+            .disabled(!appState.installationMutationsAllowed || appState.gatewayStartupInProgress
+                      || (action == .start) == appState.gatewayReachable)
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Live monitoring stops until the gateway is started again, and agent hooks follow their configured failure mode. Audit, Logs, Activity, and alert history remain available.")
+        } message: { action in
+            switch action {
+            case .start:
+                Text("The gateway will load the saved configuration and begin monitoring configured agents.")
+            case .restart:
+                Text("Live monitoring pauses while the gateway reloads the saved configuration. Agent hooks follow their configured failure mode during the interruption.")
+            case .stop:
+                Text("Live monitoring stops until the gateway is started again, and agent hooks follow their configured failure mode. Audit, Logs, Activity, and alert history remain available.")
+            }
         }
         .sheet(isPresented: commandPaletteBinding) {
             CommandPaletteView()
@@ -223,6 +233,17 @@ struct MainWindow: View {
                 .background(Cisco.criticalFill, in: Capsule())
                 .foregroundStyle(.white)
                 .accessibilityLabel("\(appState.unackedAlerts.filter { $0.severity > .info }.count) unacknowledged alerts")
+        case .sandboxes where appState.gatewayReachable && appState.sandbox.error.isEmpty && appState.sandbox.state == "ready":
+            let count = appState.sandbox.attentionCount
+            if count > 0 {
+                Text("\(count)")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Cisco.orange.opacity(0.2), in: Capsule())
+                    .accessibilityLabel("\(count) sandbox requests and blocked destinations")
+                    .help("Pending requests and distinct blocked destinations you can review")
+            }
         case .overview:
             if case .degraded = appState.menuBarState {
                 Image(systemName: "exclamationmark.triangle.fill")

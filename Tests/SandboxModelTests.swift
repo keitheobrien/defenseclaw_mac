@@ -1157,6 +1157,12 @@ struct SandboxModelTests {
             ["seq": 3, "kind": "egress.blocked", "sandbox": "s", "host": "other.example", "port": 443, "unblockable": true],
         ]), notify: false)
         expect(snapshot.currentBlocks().count == 3 && snapshot.currentBlocks(sandbox: "s").count == 2, "three blocks in force")
+        expect(snapshot.attentionCount == 4, "three destinations across two sandboxes and one ask")
+        var repeated = snapshot
+        _ = repeated.merge(events: events([
+            ["seq": 4, "kind": "egress.blocked", "sandbox": "s", "host": "WWW.EXAMPLE.COM", "port": 80, "unblockable": true],
+        ]), notify: false)
+        expect(repeated.attentionCount == 4, "case and port do not duplicate a blocked host")
         // A rejection, or a failed apply, lifts nothing.
         _ = snapshot.merge(events: events([
             ["seq": 4, "kind": "approval.resolved", "sandbox": "s", "host": "www.example.com", "approval_id": "ap_0",

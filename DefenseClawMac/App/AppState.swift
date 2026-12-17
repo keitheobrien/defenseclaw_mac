@@ -212,10 +212,10 @@ final class AppState {
     /// First-run sheet dismissal for this launch (Open Activity / Esc); the
     /// sheet re-presents next launch while no configuration exists.
     var firstRunDismissed = false
-    /// Stop is the one gateway action that removes live monitoring, so both
-    /// entry points (Overview and the Gateway menu) ask first. The main
-    /// window presents the dialog.
-    var gatewayStopConfirmationPresented = false
+    var pendingGatewayAction: GatewayAdminAction?
+    /// Scoped to this installation and app session. Only a successful
+    /// gateway restart after the save clears this reminder.
+    var configRestartPending: UUID?
     var firstRunSetupInProgress = false
     var firstRunSetupNeedsCompletion = false
     var runtimeBannerDismissed = false
@@ -611,6 +611,8 @@ final class AppState {
         probeResolved = false
         gatewayReachable = false
         lastGatewayError = nil
+        pendingGatewayAction = nil
+        configRestartPending = nil
         config = DefenseClawConfig()
         installDetected = false
         aiSnapshot = AIUsageSnapshot()
@@ -1172,6 +1174,7 @@ final class AppState {
         let arguments = SecretStandardInputTransport.arguments(
             arguments, binary: binary, standardInput: standardInput, runtimeVersion: installedRuntimeVersion
         )
+        let pendingRestart = configRestartPending
         let result = await activity.run(
             id: runID,
             title: title,
@@ -1187,6 +1190,12 @@ final class AppState {
             suggestedNextAction: suggestedNextAction,
             outputSummary: outputSummary
         )
+        if mutation, SetupTaskCatalog.clearsRestart(
+            pending: configRestartPending, startedWith: pendingRestart,
+            succeeded: result.succeeded, binary: binary, arguments: arguments
+        ) {
+            configRestartPending = nil
+        }
         if result.succeeded, refreshOnSuccess {
             NotificationCenter.default.post(name: .dcRefreshPanel, object: nil)
             reloadConfig()
@@ -2579,9 +2588,9 @@ final class AppState {
         }
     }
 
-    func requestGatewayStop() {
+    func requestGatewayAction(_ action: GatewayAdminAction) {
         AppDelegate.openMainWindow()
-        gatewayStopConfirmationPresented = true
+        pendingGatewayAction = action
     }
 
     static func gatewayActionTitle(_ action: String) -> String {

@@ -37,12 +37,27 @@ enum DynamicConfigCatalog {
     from defenseclaw.tui.panels.setup import build_setup_sections
     cfg = dc_config.load()
     out = []
-    for s in build_setup_sections(cfg):
+    import inspect
+    options = {}
+    params = inspect.signature(build_setup_sections).parameters
+    if "observability_status" in params:
+        try:
+            from defenseclaw.observability.v8_status import inspect_v8_operator_status, source_is_v8
+            path = dc_config.config_path_for_data_dir(None)
+            if source_is_v8(path):
+                options["observability_status"] = inspect_v8_operator_status(path)
+        except Exception:
+            # Never pass exception text (which may contain config values) to the UI.
+            if "observability_status_error" in params:
+                options["observability_status_error"] = "Telemetry plan unavailable. Check Observability in Setup."
+    for s in build_setup_sections(cfg, **options):
         fields = []
         for f in s.fields:
             kind = str(f.kind)
             # Passwords are write-only in the editor — never ship the value.
             value = "" if kind == "password" else str(f.value)
+            if kind == "header" and f.key == "observability.hint":
+                value = "Manage destinations in Setup → Observability. Review redaction and retention before exporting."
             fields.append({
                 "label": f.label, "key": f.key, "kind": kind,
                 "value": value, "options": [str(o) for o in f.options],

@@ -160,7 +160,7 @@ enum RuntimeV1Inventory {
     /// .agent_identities_all) and the TUI keys its cursor
     /// (inventory_state._row_key): a hint spelled another way is still the
     /// same row, and two claimed roots of one agent are two rows.
-    static func agentRows(_ output: String) -> (items: [InventoryItem], note: String)? {
+    static func agentRows(_ output: String) -> (items: [InventoryItem], partial: Bool, note: String)? {
         guard let object = InventoryOutputParser.firstJSONObject(in: output),
               let rows = object["identities"] as? [[String: Any]] else { return nil }
         var seen = Set<String>()
@@ -179,9 +179,13 @@ enum RuntimeV1Inventory {
                 detail: text(row, "user", "user_name", "user_id"), connector: text(row, "connector"), status: "observed",
                 fields: agentFields(row, installFP: installFP, installHint: installHint))
         }
-        let total = (object["total"] as? Int) ?? rows.count
-        let note = total > items.count ? "Showing \(items.count) of \(total) agent identities (bounded to 1,000)." : ""
-        return (items, note)
+        // A cursor is authoritative even without a total. A repeated claimed
+        // root can reduce the displayed count without implying another page.
+        let total = count(object["total"])
+        let partial = !text(object, "next_cursor").isEmpty || rows.count > 1000 || total > rows.count
+        let size = total > items.count ? "\(items.count) of \(total)" : "\(items.count)"
+        let note = partial ? "Showing \(size) agent identities. + means more identities are available." : ""
+        return (items, partial, note)
     }
 
     /// The identity detail in the TUI's order (inventory_state detail view):

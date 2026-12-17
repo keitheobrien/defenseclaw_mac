@@ -288,7 +288,7 @@ enum DocsLinks {
         case sandboxesOff, sandboxesUnavailable, sandboxAccountDenied, sandboxAdminControls
         case sandboxNetwork, sandboxFirstSession, sandboxVault
         case alertRule, alertFalseBlock, customRulePack
-        case runtimeGrants, runtimePlaneD, substrateSignIn, setupProblems, knownLimits
+        case claudeDesktop, runtimeCoverage, runtimeCorrelation, runtimeGrants, runtimePlaneD, substrateSignIn, setupProblems, knownLimits
         case commandReference, sandboxUndo, mcpServers, installScan
     }
 
@@ -315,6 +315,9 @@ enum DocsLinks {
         case .alertRule: page("guardrail/why-blocked/", "read-the-rule-id")
         case .alertFalseBlock: page("guardrail/why-blocked/", "fix-a-false-block")
         case .customRulePack: page("guardrail/rules/", "add-your-own-pack")
+        case .claudeDesktop: page("ai-discovery/inventory/", "claude-desktop-and-cowork")
+        case .runtimeCoverage: page("ai-discovery/runtime/", "coverage-is-reported-never-implied")
+        case .runtimeCorrelation: page("ai-discovery/runtime/", "correlation-with-the-inventory")
         case .runtimeGrants: page("ai-discovery/runtime/", "ask-the-host-what-is-missing")
         case .runtimePlaneD: page("ai-discovery/runtime/", "plane-d-agent-runtime-visibility-preview")
         case .substrateSignIn: page("substrate/troubleshooting/", "sign-in")
