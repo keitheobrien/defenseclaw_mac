@@ -22,9 +22,58 @@ enum RuntimePayload {
     }
 }
 
+// Each session supplies its own scenario. Never contact the real release service.
+private final class ReleaseProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let scenario = request.value(forHTTPHeaderField: "X-Fixture")!
+        let url = request.url!
+        let runtime = url.path.contains(UpdateChecker.runtimeRepo)
+        let repo = runtime ? UpdateChecker.runtimeRepo : UpdateChecker.repo
+        let base = "https://github.com/\(repo)/releases"
+        var final = url
+        var status = 200
+        var headers = [String: String]()
+        var body = ""
+        if url.host == "api.github.com" {
+            precondition(!runtime, "a second API call during the quota window must be skipped")
+            if scenario == "timeout" || scenario == "tls" {
+                client!.urlProtocol(self, didFailWithError: URLError(scenario == "timeout" ? .timedOut : .secureConnectionFailed))
+                return
+            }
+            status = scenario == "429" ? 429 : 403
+            if scenario != "denied" && status == 403 { headers["X-RateLimit-Remaining"] = "0" }
+        } else if url.absoluteString == "\(base)/latest" {
+            precondition(request.httpMethod == "HEAD")
+            let tag = runtime ? "1.0.13" : "v1.1.43"
+            final = URL(string: "\(base)/tag/\(tag)")!
+            if scenario == "redirect" { final = URL(string: "https://example.invalid/tag/v1.1.43")! }
+            if scenario == "preview" { final = URL(string: "\(base)/tag/v1.1.43-rc1")! }
+        } else {
+            precondition(url.absoluteString == "\(base)/expanded_assets/v1.1.43")
+            let path = "/\(repo)/releases/download/v1.1.43/DefenseClawMac-1.1.43"
+            let dmg = String(repeating: "a", count: 64)
+            let zip = String(repeating: "b", count: scenario == "short" ? 63 : 64)
+            let row = "<li><a href=\"\(path).zip\">ZIP</a><span>sha256:\(zip)</span></li>"
+            body = "<ul><li><a href=\"\(path).dmg\">DMG</a><span>sha256:\(dmg)</span></li>"
+            if scenario != "missing" { body += row }
+            if scenario == "duplicate" { body += row }
+            body += "</ul>"
+            if scenario == "wrong-assets" { final = URL(string: "\(base)/expanded_assets/v1.1.42")! }
+        }
+        let reply = HTTPURLResponse(url: final, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client!.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: Data(body.utf8))
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @main
 struct UpdateCheckerVerificationTests {
-    static func main() {
+    static func main() async {
+        await verifiesPublicReleaseFallback()
         pinsExpectedPublisherRequirement()
         rejectsUnverifiedSelfUpdateAssets()
         selectsVerifiedSelfUpdateAsset()
@@ -35,6 +84,28 @@ struct UpdateCheckerVerificationTests {
         selectsDigestBoundRuntimeInstallerAsset()
         rejectsMutableOrUnverifiableRuntimeInstallerAssets()
         print("Update checker verification tests passed")
+    }
+
+    private static func verifiesPublicReleaseFallback() async {
+        for scenario in ["403", "429", "timeout", "tls", "denied", "redirect", "preview", "short", "missing", "duplicate", "wrong-assets"] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [ReleaseProtocol.self]
+            config.httpAdditionalHeaders = ["X-Fixture": scenario]
+            let updater = UpdateChecker(session: URLSession(configuration: config))
+            let result = await updater.latestRelease()
+            if ["403", "429", "timeout"].contains(scenario) {
+                expect(result?.assetSHA256 == String(repeating: "b", count: 64), "only the ZIP checksum is selected")
+                expect(result?.assetURL == "https://github.com/\(UpdateChecker.repo)/releases/download/v1.1.43/DefenseClawMac-1.1.43.zip",
+                       "asset is pinned to the selected release")
+                expect(UpdateChecker.isNewer(result?.version ?? "", than: "1.1.42"), "previous app sees the new release")
+                expect(!UpdateChecker.isNewer(result?.version ?? "", than: "1.1.43"), "current app stays current")
+                if scenario == "timeout" { continue }
+                let runtime = await updater.latestRuntimeRelease()
+                expect(runtime?.version == "1.0.13", "upstream release remains visible during API backoff")
+            } else {
+                expect(result == nil, "reject unverifiable release or non-quota denial (\(scenario))")
+            }
+        }
     }
 
     private static func pinsExpectedPublisherRequirement() {

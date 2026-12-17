@@ -132,7 +132,7 @@ final class AppState {
     private(set) var stream: EventStreamReader
     let cli: CLIRunner
     let activity: CommandActivityStore
-    let updater = UpdateChecker()
+    let updater: UpdateChecker
     private(set) var installationContext: InstallationContext
     /// Presence/provenance of any runtime found before the bundled installer
     /// is offered. Source-owned development runtimes are never app-upgraded.
@@ -227,6 +227,7 @@ final class AppState {
     /// True when the last release lookup failed (offline / GitHub rate limit) —
     /// "Up to date" must not be claimed on a failed check.
     var lastCheckFailed = false
+    var publishedAppVersion: String?
     var appUpdateCheckFailed = false
     var runtimeUpdateCheckFailed = false
 
@@ -407,11 +408,13 @@ final class AppState {
 
     init(
         installationContext: InstallationContext = .resolve(),
+        updater: UpdateChecker = UpdateChecker(),
         gatewayListenerTrust: @escaping @Sendable (URL) -> Bool = { GatewayListenerTrust.isTrusted($0) },
         runtimeUpgradeAgents: @escaping @Sendable () async throws -> [RuntimeUpgradeAgent] = {
             try await Task.detached(priority: .utility) { try RuntimeUpgradeAgents.running() }.value
         }
     ) {
+        self.updater = updater
         self.installationContext = installationContext
         configStore = ConfigStore(context: installationContext)
         gateway = GatewayClient(
@@ -668,8 +671,7 @@ final class AppState {
             // Local runtime detection is independent of the throttled GitHub
             // release lookup so every launch can report the installed CLI.
             await refreshInstalledRuntimeVersion()
-            // Respect the persisted 6h check window — relaunches must not
-            // burn the unauthenticated GitHub API quota (60/hr per IP).
+            // Check once per launch, then let the pulse handle retries.
             await checkForUpdates()
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in }
@@ -972,7 +974,7 @@ final class AppState {
         guard installationSnapshotIsCurrent(generation) else { return }
         await refreshSandboxes()
         guard installationSnapshotIsCurrent(generation) else { return }
-        await checkForUpdates() // no-op unless 6h have passed
+        await checkForUpdates() // throttled after success or failure
     }
 
     /// `force` reloads the runtime's alert list even when nothing it depends
@@ -1721,14 +1723,16 @@ final class AppState {
     /// hide an update prompt, then recheck both releases every 6h by the pulse.
     func checkForUpdates(force: Bool = false) async {
         guard !updateOperationInProgress else { return }
-        guard force || !runtimeReleaseChecked || Date().timeIntervalSince1970 - lastUpdateCheckTime > 6 * 3600 else { return }
         let now = Date().timeIntervalSince1970
+        // A brief network outage at launch should not hide updates for six hours.
+        let interval: TimeInterval = lastCheckFailed ? 15 * 60 : 6 * 3600
+        guard force || !runtimeReleaseChecked || now - lastUpdateCheckTime >= interval else { return }
         lastUpdateCheckTime = now
         lastMacAppUpdateCheckTime = now
         lastRuntimeUpdateCheckTime = now
 
-        let appRelease = await refreshMacAppUpdate()
-        let runtimeRelease = await refreshRuntimeUpdate()
+        let appRelease = await refreshMacAppUpdate(manual: force)
+        let runtimeRelease = await refreshRuntimeUpdate(manual: force)
         lastCheckFailed = (appRelease == nil || runtimeRelease == nil)
     }
 
@@ -1739,7 +1743,7 @@ final class AppState {
         guard force || Date().timeIntervalSince1970 - lastMacAppUpdateCheckTime > 6 * 3600 else { return }
         lastMacAppUpdateCheckTime = Date().timeIntervalSince1970
 
-        _ = await refreshMacAppUpdate()
+        _ = await refreshMacAppUpdate(manual: force)
         lastCheckFailed = appUpdateCheckFailed || runtimeUpdateCheckFailed
     }
 
@@ -1752,11 +1756,11 @@ final class AppState {
         guard force || !runtimeReleaseChecked || Date().timeIntervalSince1970 - lastRuntimeUpdateCheckTime > 6 * 3600 else { return }
         lastRuntimeUpdateCheckTime = Date().timeIntervalSince1970
 
-        _ = await refreshRuntimeUpdate(refreshInstalledVersion: false)
+        _ = await refreshRuntimeUpdate(manual: force, refreshInstalledVersion: false)
         lastCheckFailed = appUpdateCheckFailed || runtimeUpdateCheckFailed
     }
 
-    private func refreshMacAppUpdate() async -> ReleaseInfo? {
+    private func refreshMacAppUpdate(manual: Bool) async -> ReleaseInfo? {
         upgradeState = .checking
         defer {
             if upgradeState == .checking { upgradeState = .idle }
@@ -1767,8 +1771,9 @@ final class AppState {
         let appRelease = await updater.latestRelease()
         if let release = appRelease {
             appUpdateCheckFailed = false
+            publishedAppVersion = release.version
             if UpdateChecker.isNewer(release.version, than: UpdateChecker.currentVersion) {
-                if release != availableUpdate { updateBannerDismissed = false }
+                if manual || release.version != availableUpdate?.version { updateBannerDismissed = false }
                 availableUpdate = release
             } else {
                 availableUpdate = nil
@@ -1872,7 +1877,7 @@ final class AppState {
         }
     }
 
-    private func refreshRuntimeUpdate(refreshInstalledVersion: Bool = true) async -> ReleaseInfo? {
+    private func refreshRuntimeUpdate(manual: Bool, refreshInstalledVersion: Bool = true) async -> ReleaseInfo? {
         runtimeUpgradeState = .checking
         defer {
             if runtimeUpgradeState == .checking { runtimeUpgradeState = .idle }
@@ -1891,7 +1896,7 @@ final class AppState {
         if let runtimeRelease { publishedRuntimeVersion = runtimeRelease.version }
         if let installed = installedRuntimeVersion, let latest = runtimeRelease {
             if UpdateChecker.isNewer(latest.version, than: installed) {
-                if latest != availableRuntimeUpdate { runtimeBannerDismissed = false }
+                if manual || latest.version != availableRuntimeUpdate?.version { runtimeBannerDismissed = false }
                 availableRuntimeUpdate = latest
             } else {
                 availableRuntimeUpdate = nil
@@ -1918,25 +1923,13 @@ final class AppState {
         return errorLine ?? "defenseclaw upgrade exited \(exitCode). See Copy Full Upgrade Log in Settings."
     }
 
-    func performMacAppUpgradeCheck() {
-        Task {
-            await checkForMacAppUpdate(force: true)
-            performUpgrade()
-        }
-    }
-
-    func performRuntimeUpgradeCheck() {
-        Task {
-            await checkForRuntimeUpdate(force: true)
-            _ = await runRuntimeUpgradeIfAvailable()
-        }
-    }
-
     func performBothUpgrades() {
+        guard let app = availableUpdate, let runtime = availableRuntimeUpdate,
+              !sourceDevelopmentRuntimeDetected, !updateOperationInProgress else { return }
         Task {
-            await checkForUpdates(force: true)
-            let runtimeReady = await runRuntimeUpgradeIfAvailable()
-            if runtimeReady, availableUpdate != nil { performUpgrade() }
+            guard availableRuntimeUpdate == runtime, availableUpdate == app,
+                  await runRuntimeUpgradeIfAvailable(), availableUpdate == app else { return }
+            performUpgrade()
         }
     }
 
@@ -2154,8 +2147,8 @@ final class AppState {
 
     /// Download, install over the current bundle, and restart the app.
     func performUpgrade() {
-        guard runtimeUpgradeRunID == nil, !runtimeInstallState.isRunning,
-              let release = availableUpdate, upgradeState == .idle || upgradeState == .checking else { return }
+        guard runtimeUpgradeRunID == nil, !updateOperationInProgress,
+              let release = availableUpdate else { return }
         upgradeState = .downloading
         Task {
             let failure = await updater.downloadAndInstall(release) { state in

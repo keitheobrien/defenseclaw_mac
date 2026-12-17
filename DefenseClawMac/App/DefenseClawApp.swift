@@ -26,6 +26,7 @@ import UserNotifications
 struct DefenseClawApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState: AppState
+    @Environment(\.openSettings) private var openSettings
 
     init() {
         CLIProcessGroupLauncher.execIfRequested()
@@ -64,11 +65,9 @@ struct DefenseClawApp: App {
             CommandGroup(replacing: .newItem) { }
             CommandGroup(after: .appSettings) {
                 Button("Check for Updates…") {
+                    appState.selectedSettingsTab = .general
+                    openSettings()
                     Task { await appState.checkForUpdates(force: true) }
-                    // Surface the result where the versions live: Settings ▸ General.
-                    if NSApp.responds(to: Selector(("showSettingsWindow:"))) {
-                        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                    }
                 }
                 .disabled(appState.updateOperationInProgress)
             }

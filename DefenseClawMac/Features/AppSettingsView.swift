@@ -85,15 +85,40 @@ private struct GeneralSettings: View {
                 }
 
                 Section("Updates — Mac app (this application)") {
-                    LabeledContent("Installed", value: UpdateChecker.currentVersion)
-                    if let update = appState.availableUpdate {
-                        LabeledContent("Available", value: update.tag)
+                    LabeledContent("Installed") {
+                        HStack(spacing: 10) {
+                            Text(UpdateChecker.currentVersion)
+                            Button(macAppButtonTitle) {
+                                if canInstallApp {
+                                    appState.performUpgrade()
+                                } else {
+                                    Task { await appState.checkForMacAppUpdate(force: true) }
+                                }
+                            }
+                            .disabled(macAppActionDisabled)
+                        }
+                    }
+                    if appState.upgradeState == .checking {
+                        LabeledContent("Status", value: "Checking GitHub…")
+                    } else if appState.appUpdateCheckFailed {
+                        LabeledContent("Status", value: "Couldn’t verify the latest release")
+                        Link("View releases on GitHub", destination: URL(string: "https://github.com/\(UpdateChecker.repo)/releases")!)
+                    } else if let update = appState.availableUpdate {
+                        LabeledContent("Available") {
+                            HStack(spacing: 10) {
+                                Text(update.tag)
+                                if let url = URL(string: update.htmlURL) {
+                                    Link("Release notes", destination: url)
+                                }
+                            }
+                        }
                         macAppStatus
+                    } else if let latest = appState.publishedAppVersion {
+                        LabeledContent("Latest release", value: latest)
+                        LabeledContent("Status", value: UpdateChecker.isNewer(UpdateChecker.currentVersion, than: latest)
+                                       ? "Newer than the latest release" : "Up to date")
                     } else {
-                        LabeledContent("Status",
-                                       value: appState.appUpdateCheckFailed
-                                           ? "Could not check (offline or GitHub rate-limited)"
-                                           : "Up to date")
+                        LabeledContent("Status", value: "Not checked yet")
                     }
                 }
 
@@ -105,7 +130,10 @@ private struct GeneralSettings: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
-                    if let update = appState.availableRuntimeUpdate {
+                    if appState.runtimeUpdateCheckFailed {
+                        LabeledContent("Status", value: "Couldn’t verify the latest runtime release")
+                        Link("View runtime releases on GitHub", destination: URL(string: "https://github.com/\(UpdateChecker.runtimeRepo)/releases")!)
+                    } else if let update = appState.availableRuntimeUpdate {
                         LabeledContent("Available") {
                             HStack {
                                 Text(update.tag)
@@ -170,22 +198,25 @@ private struct GeneralSettings: View {
 
                 Section("Update Actions") {
                     HStack(spacing: 8) {
-                        Button(macAppButtonTitle) {
-                            appState.performMacAppUpgradeCheck()
-                        }
-                        .disabled(macAppActionDisabled)
-
                         if !appState.sourceDevelopmentRuntimeDetected {
                             Button(runtimeButtonTitle) {
-                                appState.performRuntimeUpgradeCheck()
+                                if canUpgradeRuntime {
+                                    appState.performRuntimeUpgrade()
+                                } else {
+                                    Task { await appState.checkForRuntimeUpdate(force: true) }
+                                }
                             }
                             .disabled(runtimeActionDisabled)
                         }
 
                         Button(bothButtonTitle) {
-                            appState.performBothUpgrades()
+                            if canInstallApp && canUpgradeRuntime {
+                                appState.performBothUpgrades()
+                            } else {
+                                Task { await appState.checkForUpdates(force: true) }
+                            }
                         }
-                        .disabled(macAppActionDisabled || runtimeActionDisabled)
+                        .disabled(canInstallApp && canUpgradeRuntime ? runtimeActionDisabled : appState.updateOperationInProgress)
                     }
                     // `defenseclaw rollback`: present only while the runtime
                     // keeps the install the last upgrade replaced.
@@ -227,8 +258,6 @@ private struct GeneralSettings: View {
     @ViewBuilder
     private var macAppStatus: some View {
         switch appState.upgradeState {
-        case .checking:
-            Text("Checking…").font(.caption).foregroundStyle(.secondary)
         case .downloading:
             Text("Downloading…").font(.caption).foregroundStyle(.secondary)
         case .installing:
@@ -274,12 +303,20 @@ private struct GeneralSettings: View {
         return nil
     }
 
+    private var canInstallApp: Bool {
+        appState.availableUpdate != nil && !appState.appUpdateCheckFailed
+    }
+
+    private var canUpgradeRuntime: Bool {
+        appState.availableRuntimeUpdate != nil && !appState.runtimeUpdateCheckFailed && !appState.sourceDevelopmentRuntimeDetected
+    }
+
     private var macAppButtonTitle: String {
         switch appState.upgradeState {
         case .checking: "Checking App…"
         case .downloading: "Downloading App…"
         case .installing: "Installing App…"
-        default: appState.availableUpdate == nil ? "Check Mac App" : "Install & Restart"
+        default: canInstallApp ? "Install & Restart" : "Check Mac App"
         }
     }
 
@@ -288,13 +325,13 @@ private struct GeneralSettings: View {
         switch appState.runtimeUpgradeState {
         case .checking: return "Checking Runtime…"
         case .downloading, .installing: return "Upgrading Runtime…"
-        default: return appState.availableRuntimeUpdate == nil ? "Check Runtime" : "Upgrade Runtime"
+        default: return canUpgradeRuntime ? "Upgrade Runtime" : "Check Runtime"
         }
     }
 
     private var bothButtonTitle: String {
-        if appState.availableUpdate != nil || appState.availableRuntimeUpdate != nil {
-            return "Install Available Updates"
+        if canInstallApp && canUpgradeRuntime {
+            return "Install Both"
         }
         return "Check Both"
     }
@@ -311,9 +348,6 @@ private struct GeneralSettings: View {
         }
         guard appState.installedRuntimeVersion != nil else {
             return "Runtime CLI not detected"
-        }
-        if appState.runtimeUpdateCheckFailed {
-            return "Installed; update check unavailable"
         }
         if !appState.runtimeReleaseChecked {
             return "Installed"
@@ -334,11 +368,7 @@ private struct GeneralSettings: View {
     }
 
     private var macAppActionDisabled: Bool {
-        if appState.runtimeUpgradeRunID != nil || appState.runtimeInstallState.isRunning { return true }
-        return switch appState.upgradeState {
-        case .checking, .downloading, .installing: true
-        default: false
-        }
+        appState.runtimeUpgradeRunID != nil || appState.updateOperationInProgress
     }
 
     private var runtimeActionDisabled: Bool {

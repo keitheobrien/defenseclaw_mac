@@ -109,6 +109,13 @@ actor UpdateChecker {
         return numbers.count == parts.count ? numbers : nil
     }
 
+    private let session: URLSession
+    private var apiRetryAt = Date.distantPast
+
+    init(session: URLSession = URLSession(configuration: .ephemeral)) {
+        self.session = session
+    }
+
     // MARK: - Check
 
     /// Latest Mac-app release.
@@ -150,20 +157,100 @@ actor UpdateChecker {
     }
 
     private func fetchLatest(repo: String, requireSelfUpdateAsset: Bool) async -> ReleaseInfo? {
+        if Date() < apiRetryAt {
+            return await publicRelease(repo: repo, requireSelfUpdateAsset: requireSelfUpdateAsset)
+        }
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 10)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where Self.isTransient(error) {
+            return await publicRelease(repo: repo, requireSelfUpdateAsset: requireSelfUpdateAsset)
+        } catch {
+            return nil
+        }
+        guard let http = response as? HTTPURLResponse, http.url == url else { return nil }
+        let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+        if http.statusCode == 429 || (http.statusCode == 403 &&
+            (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || retryAfter != nil)) {
+            let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) ?? 0
+            apiRetryAt = max(Date(timeIntervalSince1970: reset),
+                             Date().addingTimeInterval(retryAfter.flatMap(Double.init) ?? 60))
+            return await publicRelease(repo: repo, requireSelfUpdateAsset: requireSelfUpdateAsset)
+        }
+        guard http.statusCode == 200,
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = dict["tag_name"] as? String
-        else { return nil }
+              let tag = dict["tag_name"] as? String,
+              Self.numericVersionComponents(tag) != nil else { return nil }
         return Self.releaseInfo(
             from: dict,
             repo: repo,
             tag: tag,
             requireSelfUpdateAsset: requireSelfUpdateAsset
         )
+    }
+
+    private static func isTransient(_ error: URLError) -> Bool {
+        error.code == .timedOut || error.code == .networkConnectionLost
+    }
+
+    // Retry a dropped public metadata request once. Never retry a denial,
+    // invalid certificate, cancellation or malformed response.
+    private func publicMetadata(_ request: URLRequest) async -> (Data, URLResponse)? {
+        do {
+            return try await session.data(for: request)
+        } catch let error as URLError where Self.isTransient(error) && !Task.isCancelled {
+            return try? await session.data(for: request)
+        } catch {
+            return nil
+        }
+    }
+
+    // Anonymous API quota is shared across a network. GitHub's public Latest link
+    // identifies the stable tag independently. Never guess a ZIP or its digest.
+    private func publicRelease(repo: String, requireSelfUpdateAsset: Bool) async -> ReleaseInfo? {
+        let base = "https://github.com/\(repo)/releases"
+        guard let url = URL(string: "\(base)/latest") else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "HEAD"
+        guard let (_, response) = await publicMetadata(request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let tag = response.url?.lastPathComponent,
+              tag.range(of: #"^v?[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+              Self.numericVersionComponents(tag) != nil,
+              response.url?.absoluteString == "\(base)/tag/\(tag)" else { return nil }
+
+        var metadata: [String: Any] = ["html_url": "\(base)/tag/\(tag)"]
+        if requireSelfUpdateAsset {
+            guard let assets = URL(string: "\(base)/expanded_assets/\(tag)") else { return nil }
+            let lookup = URLRequest(url: assets, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            guard let (data, reply) = await publicMetadata(lookup),
+                  (reply as? HTTPURLResponse)?.statusCode == 200, reply.url == assets else { return nil }
+            let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            let name = "DefenseClawMac-\(version).zip"
+            let path = "/\(repo)/releases/download/\(tag)/\(name)"
+            guard let digest = Self.publicAssetDigest(data, path: path) else { return nil }
+            metadata["assets"] = [["name": name, "browser_download_url": "https://github.com\(path)",
+                                   "digest": digest]]
+        }
+        return Self.releaseInfo(from: metadata, repo: repo, tag: tag, requireSelfUpdateAsset: requireSelfUpdateAsset)
+    }
+
+    // Fail closed if the asset list changes or the ZIP row is ambiguous. A DMG
+    // or source archive checksum must never be used to authenticate the app.
+    private static func publicAssetDigest(_ data: Data, path: String) -> String? {
+        guard data.count <= 1_048_576,
+              let doc = try? XMLDocument(data: data, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+              let rows = try? doc.nodes(forXPath: "//*[local-name()='li'][.//*[local-name()='a' and @href='\(path)']]"),
+              rows.count == 1, let row = rows.first,
+              (try? row.nodes(forXPath: ".//*[local-name()='a']").count) == 1,
+              let sums = try? row.nodes(forXPath: ".//*[local-name()='span' and starts-with(text(), 'sha256:')]"),
+              sums.count == 1, let digest = sums.first?.stringValue,
+              digest.range(of: #"^sha256:[0-9a-f]{64}\z"#, options: .regularExpression) != nil else { return nil }
+        return digest
     }
 
     nonisolated static func releaseInfo(
