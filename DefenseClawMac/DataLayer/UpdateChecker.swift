@@ -163,8 +163,16 @@ actor UpdateChecker {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse, http.url == url else { return nil }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where Self.isTransient(error) {
+            return await publicRelease(repo: repo, requireSelfUpdateAsset: requireSelfUpdateAsset)
+        } catch {
+            return nil
+        }
+        guard let http = response as? HTTPURLResponse, http.url == url else { return nil }
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
         if http.statusCode == 429 || (http.statusCode == 403 &&
             (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || retryAfter != nil)) {
@@ -185,6 +193,22 @@ actor UpdateChecker {
         )
     }
 
+    private static func isTransient(_ error: URLError) -> Bool {
+        error.code == .timedOut || error.code == .networkConnectionLost
+    }
+
+    // Retry a dropped public metadata request once. Never retry a denial,
+    // invalid certificate, cancellation or malformed response.
+    private func publicMetadata(_ request: URLRequest) async -> (Data, URLResponse)? {
+        do {
+            return try await session.data(for: request)
+        } catch let error as URLError where Self.isTransient(error) && !Task.isCancelled {
+            return try? await session.data(for: request)
+        } catch {
+            return nil
+        }
+    }
+
     // Anonymous API quota is shared across a network. GitHub's public Latest link
     // identifies the stable tag independently. Never guess a ZIP or its digest.
     private func publicRelease(repo: String, requireSelfUpdateAsset: Bool) async -> ReleaseInfo? {
@@ -192,7 +216,7 @@ actor UpdateChecker {
         guard let url = URL(string: "\(base)/latest") else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "HEAD"
-        guard let (_, response) = try? await session.data(for: request),
+        guard let (_, response) = await publicMetadata(request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let tag = response.url?.lastPathComponent,
               tag.range(of: #"^v?[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
@@ -203,7 +227,7 @@ actor UpdateChecker {
         if requireSelfUpdateAsset {
             guard let assets = URL(string: "\(base)/expanded_assets/\(tag)") else { return nil }
             let lookup = URLRequest(url: assets, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-            guard let (data, reply) = try? await session.data(for: lookup),
+            guard let (data, reply) = await publicMetadata(lookup),
                   (reply as? HTTPURLResponse)?.statusCode == 200, reply.url == assets else { return nil }
             let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
             let name = "DefenseClawMac-\(version).zip"

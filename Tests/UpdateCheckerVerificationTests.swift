@@ -39,6 +39,10 @@ private final class ReleaseProtocol: URLProtocol {
         var body = ""
         if url.host == "api.github.com" {
             precondition(!runtime, "a second API call during the quota window must be skipped")
+            if scenario == "timeout" || scenario == "tls" {
+                client!.urlProtocol(self, didFailWithError: URLError(scenario == "timeout" ? .timedOut : .secureConnectionFailed))
+                return
+            }
             status = scenario == "429" ? 429 : 403
             if scenario != "denied" && status == 403 { headers["X-RateLimit-Remaining"] = "0" }
         } else if url.absoluteString == "\(base)/latest" {
@@ -83,18 +87,19 @@ struct UpdateCheckerVerificationTests {
     }
 
     private static func verifiesPublicReleaseFallback() async {
-        for scenario in ["403", "429", "denied", "redirect", "preview", "short", "missing", "duplicate", "wrong-assets"] {
+        for scenario in ["403", "429", "timeout", "tls", "denied", "redirect", "preview", "short", "missing", "duplicate", "wrong-assets"] {
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [ReleaseProtocol.self]
             config.httpAdditionalHeaders = ["X-Fixture": scenario]
             let updater = UpdateChecker(session: URLSession(configuration: config))
             let result = await updater.latestRelease()
-            if scenario == "403" || scenario == "429" {
+            if ["403", "429", "timeout"].contains(scenario) {
                 expect(result?.assetSHA256 == String(repeating: "b", count: 64), "only the ZIP checksum is selected")
                 expect(result?.assetURL == "https://github.com/\(UpdateChecker.repo)/releases/download/v1.1.43/DefenseClawMac-1.1.43.zip",
                        "asset is pinned to the selected release")
                 expect(UpdateChecker.isNewer(result?.version ?? "", than: "1.1.42"), "previous app sees the new release")
                 expect(!UpdateChecker.isNewer(result?.version ?? "", than: "1.1.43"), "current app stays current")
+                if scenario == "timeout" { continue }
                 let runtime = await updater.latestRuntimeRelease()
                 expect(runtime?.version == "1.0.13", "upstream release remains visible during API backoff")
             } else {
