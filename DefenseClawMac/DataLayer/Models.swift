@@ -1612,6 +1612,7 @@ struct AISignal: Sendable, Hashable {
     /// The OpenShell sandbox a sandbox scan found the signal in (source
     /// "sandbox"); "" for a signal on this machine.
     var sandboxName: String = ""
+    var claudeDesktopSummary: String = ""
 
     func hasEligiblePresence(minimum: Double) -> Bool {
         !presenceAxisReported || presenceScore >= minimum
@@ -1674,8 +1675,40 @@ enum AISignalDecoding {
             skillEvidence: DiscoveredSkillInventory.decodeEvidence(raw["evidence"]),
             partial: (raw["partial"] as? Bool) == true,
             coverageReason: string(raw["coverage_reason"]),
-            sandboxName: string(raw["sandbox_name"])
+            sandboxName: string(raw["sandbox_name"]),
+            claudeDesktopSummary: desktopSummary(nonemptyDictionary(raw["claude_desktop"]))
         )
+    }
+
+    /// ClaudeDesktopInfo.summary. A detector that cannot verify Cowork must
+    /// not be read as evidence that it is off (including JSON 0 or 1).
+    private static func desktopSummary(_ raw: [String: Any]?) -> String {
+        guard let raw else { return "" }
+        func flag(_ key: String) -> Bool? {
+            guard let number = raw[key] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        }
+        let version = string(raw["version"]).nonEmpty ?? "installed"
+        var parts = [flag("installed") == true ? "App \(version)" : "App not found"]
+        if let deployment = ["1p": "Claude account", "3p": "Third-party inference"][string(raw["deployment"])] {
+            parts.append(deployment)
+        }
+        if let engine = string(raw["engine_version"]).nonEmpty { parts.append("Engine \(engine)") }
+        if let enabled = flag("cowork_enabled") {
+            let source = string(raw["cowork_enabled_source"])
+            parts.append("Cowork \(enabled ? "on" : "off")" + (source.isEmpty ? "" : " (\(source))"))
+        } else {
+            parts.append("Cowork unknown")
+        }
+        if flag("vm_bundle_present") == true {
+            let bytes = (raw["vm_bundle_bytes"] as? NSNumber)?.int64Value ?? 0
+            parts.append(bytes > 0 ? "VM bundle \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))" : "VM bundle present")
+        } else {
+            parts.append("No VM bundle")
+        }
+        let plugins = (raw["cowork_plugins"] as? [String] ?? []).filter { !$0.isEmpty }
+        if !plugins.isEmpty { parts.append("Plugins " + plugins.joined(separator: ", ")) }
+        return parts.joined(separator: " · ")
     }
 
     private static func decodeModel(_ raw: [String: Any]?) -> AIUsageModel? {

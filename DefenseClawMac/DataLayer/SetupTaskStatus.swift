@@ -68,9 +68,16 @@ struct SetupReadinessProblem: Equatable {
 
 enum SetupTaskCatalog {
     /// `keys list --json`, reduced to what the Status column reads.
+    struct Credential: Equatable {
+        let name: String
+        let requirement: String
+        let configured: Bool
+    }
+
     struct Credentials: Equatable {
         var rows = 0
         var missingRequired: [String] = []
+        var entries: [Credential] = []
         var error = ""
     }
 
@@ -82,6 +89,7 @@ enum SetupTaskCatalog {
         var enabled = false
         /// Added by the compiler (the built-in local store), not the operator.
         var generated = false
+        var redaction = ""
     }
 
     struct Inputs {
@@ -96,6 +104,8 @@ enum SetupTaskCatalog {
         /// nil until `setup observability list --json` has answered: the
         /// tasks that depend on the plan then have no status.
         var destinations: [Destination]? = nil
+        var failingExports: Set<String> = []
+        var restartPending = false
     }
 
     // MARK: Config readers (setup_catalog._text / _flag / _items)
@@ -143,6 +153,12 @@ enum SetupTaskCatalog {
         return !enabled
     }
 
+    /// A restart in flight cannot acknowledge a later save or a different installation.
+    static func clearsRestart(pending: UUID?, startedWith: UUID?, succeeded: Bool, binary: String, arguments: [String]) -> Bool {
+        pending != nil && pending == startedWith && succeeded
+            && binary == "defenseclaw-gateway" && arguments == ["restart"]
+    }
+
     // MARK: Readiness (setup_state.build_readiness_checks)
 
     /// overview_state._HOOK_ENFORCED_CONNECTORS: every connector but the
@@ -154,8 +170,8 @@ enum SetupTaskCatalog {
     /// The readiness checks that need attention, as far as config.yaml and
     /// the probes decide them: Connector, Gateway / API Health, Guardrail,
     /// Required Credentials, LLM Config, Regional Provider and Scanner
-    /// Availability. Telemetry, Registry / Asset Policy and Restart Pending
-    /// need the runtime's health and plan and are not rated here.
+    /// Availability, plus live export failures, registry requirements and
+    /// the app session's queued config restart.
     static func readinessProblems(_ inputs: Inputs) -> [SetupReadinessProblem] {
         let raw = inputs.raw
         var problems: [SetupReadinessProblem] = []
@@ -175,7 +191,7 @@ enum SetupTaskCatalog {
                                   fix: "defenseclaw setup guardrail --non-interactive"))
         }
         if let missing = inputs.credentials?.missingRequired, !missing.isEmpty {
-            problems.append(.init(title: "Required Credentials", detail: "\(missing.count) required credential(s) missing",
+            problems.append(.init(title: "Required Credentials", detail: "\(plural(missing.count, "required credential")) missing. Expand Credential status to see which keys to set.",
                                   fix: "defenseclaw keys fill-missing"))
         }
         let provider = text(raw, "llm.provider")
@@ -207,11 +223,35 @@ enum SetupTaskCatalog {
             problems.append(.init(title: "Scanner Availability", detail: "Scanner binaries are not configured.",
                                   fix: "defenseclaw doctor --fix --dry-run"))
         }
+        let failing = (inputs.destinations ?? []).filter {
+            $0.enabled && !$0.generated && !$0.name.isEmpty && inputs.failingExports.contains($0.name)
+        }
+        if inputs.gatewayReachable == true, !failing.isEmpty {
+            problems.append(.init(title: "Telemetry",
+                detail: "\(plural(failing.count, "export")) failing. Test the affected destinations in Observability. The local audit log stays on."))
+        }
+        if flag(raw["asset_policy.enabled"]) {
+            let missing = ["skill", "mcp", "plugin"].filter {
+                flag(raw["asset_policy.\($0).registry_required"]) && items(raw["asset_policy.\($0).registry"]).isEmpty
+            }
+            if !missing.isEmpty {
+                problems.append(.init(title: "Registry / Asset Policy",
+                    detail: "Registry entries required for \(missing.joined(separator: ", ")). Sync the registries and review entries for promotion.",
+                    fix: "defenseclaw registry sync --all"))
+            }
+        }
+        if inputs.restartPending {
+            problems.append(.init(title: "Restart Pending",
+                detail: "Saved settings take effect after a gateway restart. Use Gateway → Restart Gateway when ready."))
+        }
         return problems
     }
 
     /// setup_catalog._READINESS_OWNERS: which task owns each check.
     private static let readinessOwners: [String: [String]] = [
+        "Telemetry": ["observability"],
+        "Registry / Asset Policy": ["registries"],
+        "Restart Pending": ["gateway"],
         "Connector": ["connector"],
         "Gateway / API Health": ["gateway"],
         "Guardrail": ["guardrail"],
@@ -358,6 +398,7 @@ enum SetupTaskCatalog {
             let added = items(raw["ai_discovery.trusted_binary_prefixes"]).count
             return .init(state: .ok, text: added > 0 ? "defaults + \(added)" : "defaults")
         case "registries":
+            if owned.contains("Registry / Asset Policy") { return .init(state: .attention, text: "entries required") }
             let sources = items(raw["registries.sources"]).filter { flag($0["enabled"], default: true) }
             return sources.isEmpty ? .init(state: .off, text: "none added") : .init(state: .ok, text: plural(sources.count, "catalog"))
         case "semantic-routing":
@@ -379,6 +420,7 @@ enum SetupTaskCatalog {
             let hooks = items(raw["webhooks"]).filter { flag($0["enabled"]) }
             return hooks.isEmpty ? .init(state: .off, text: "none") : .init(state: .ok, text: plural(hooks.count, "webhook"))
         case "observability":
+            if owned.contains("Telemetry") { return .init(state: .attention, text: "export failure") }
             guard let exports else { return nil }
             if exports.isEmpty { return .init(state: .off, text: "local only") }
             // The list counts the built-in local store too, so say so.
@@ -396,6 +438,7 @@ enum SetupTaskCatalog {
             return hasPreset("local-otlp") ? .init(state: .ok, text: "wired up") : .init(state: .off)
         case "gateway":
             if owned.contains("Gateway / API Health") { return .init(state: .attention, text: "not running") }
+            if owned.contains("Restart Pending") { return .init(state: .attention, text: "restart pending") }
             // The sidecar API listener, not gateway.host/port (the OpenClaw
             // gateway uplink).
             let host = text(raw, "gateway.api_bind").nonEmpty ?? "127.0.0.1"
@@ -424,12 +467,17 @@ enum SetupTaskCatalog {
               let data = String(output[start...]).data(using: .utf8),
               let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         else { return nil }
-        let missing = rows.compactMap { row -> String? in
-            let requirement = ((row["requirement"] as? String) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-            guard requirement == "required", (row["set"] as? Bool) != true else { return nil }
-            return row["env_name"] as? String
+        let entries = rows.compactMap { row -> Credential? in
+            guard let name = (row["env_name"] ?? row["EnvName"]) as? String,
+                  name.range(of: #"^[A-Za-z_][A-Za-z0-9_]{0,127}$"#, options: .regularExpression) != nil else { return nil }
+            let raw = ((row["requirement"] ?? row["Requirement"]) as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            let requirement = ["required", "optional", "not_used"].contains(raw) ? raw : "unknown"
+            return Credential(name: name, requirement: requirement,
+                              configured: (row["set"] ?? row["Set"]) as? Bool == true)
         }
-        return Credentials(rows: rows.count, missingRequired: missing)
+        guard entries.count == rows.count else { return nil }
+        let missing = entries.filter { $0.requirement == "required" && !$0.configured }.map(\.name)
+        return Credentials(rows: rows.count, missingRequired: missing, entries: entries)
     }
 
     /// `setup observability list --json`: the canonical plan's destinations.
@@ -444,7 +492,8 @@ enum SetupTaskCatalog {
                 kind: (row["kind"] as? String) ?? "",
                 preset: (row["preset"] as? String) ?? "",
                 enabled: (row["enabled"] as? Bool) == true,
-                generated: (row["generated"] as? Bool) == true
+                generated: (row["generated"] as? Bool) == true,
+                redaction: (row["redaction"] as? String) ?? ""
             )
         }
     }

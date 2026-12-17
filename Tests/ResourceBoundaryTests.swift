@@ -554,6 +554,17 @@ struct ResourceBoundaryTests {
         limited.degraded = true
         limited.degradedReasons = ["shadow egress partially covered: this account only"]
         expect(limited.healthLabel == "WATCHING", "running planes with stated coverage limits are watching")
+        expect(!limited.fullCoverage, "partial coverage must never imply a clean host")
+        var quiet = AIRuntimeSnapshot(enabled: true, scannedAt: Date())
+        expect(!quiet.fullCoverage && quiet.coverageExplanation.contains("No monitor"), "missing planes cannot establish coverage")
+        quiet.planes = [AIRuntimePlane(plane: "a", available: true, running: true)]
+        expect(quiet.fullCoverage && quiet.planes[0].guidance.isEmpty, "healthy planes need no fix")
+        quiet.planes.append(AIRuntimePlane(plane: "b", reason: "lsof unavailable"))
+        expect(!quiet.fullCoverage && quiet.planes[1].guidance.contains("socket"), "blind sockets need a targeted hint")
+        quiet.findings = [AIRuntimeFinding(correlation: AIRuntimeCorrelation(verdict: "unobserved"))]
+        expect(quiet.needsInventoryScan, "an unobserved finding needs inventory")
+        quiet.scannedAt = nil
+        expect(!quiet.needsInventoryScan && !quiet.fullCoverage, "no suggestions based on unpolled findings")
         limited.degradedReasons.append("agent actions unavailable: permission denied")
         expect(limited.healthLabel == "DEGRADED", "an unavailable selected plane remains degraded")
         limited.scannedAt = nil

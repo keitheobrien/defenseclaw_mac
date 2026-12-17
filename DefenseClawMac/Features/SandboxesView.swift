@@ -33,6 +33,7 @@ struct SandboxesView: View {
     @State private var undoRequest: SandboxUndoRequest?
     /// The TUI's n (the launch dialog) and e (the caller's own policy).
     @State private var showLaunch = false
+    @State private var launchRemoval: (row: SandboxRow, generation: Int)?
     @State private var showPolicy = false
     /// The feed event whose detail rows are open, and whether the whole
     /// feed is listed rather than its newest rows.
@@ -112,12 +113,18 @@ struct SandboxesView: View {
             let live = Set(rows.filter(\.running).map(Self.unsyncedKey))
             unsyncedStops = unsyncedStops.intersection(live)
         }
-        .sheet(isPresented: $showLaunch) {
+        .sheet(isPresented: $showLaunch, onDismiss: {
+            defer { launchRemoval = nil }
+            guard let pending = launchRemoval, pending.generation == appState.installationGeneration,
+                  appState.sandboxActionsAvailable, snapshot.sandboxes.contains(pending.row) else { return }
+            confirmDelete = pending.row
+        }) {
             SandboxLaunchSheet(
                 choices: SandboxHarness.choices(configured: appState.sandboxConfiguredHarnesses, allowed: admin.allowedHarnesses),
                 backends: SandboxLaunchValues.backendChoices(snapshot.status),
                 defaultFolder: defaultLaunchFolder,
-                copyOnlyNote: snapshot.status.copyOnlyNote
+                copyOnlyNote: snapshot.status.copyOnlyNote,
+                reviewRemoval: { launchRemoval = ($0, appState.installationGeneration) }
             )
             .environment(appState)
         }

@@ -21,6 +21,16 @@ struct AIDiscoveryModelTests {
     private static var failureCount = 0
 
     static func main() {
+        let unknown = AISignalDecoding.decode(["claude_desktop": ["cowork_enabled": 1]])
+        expect(unknown.claudeDesktopSummary.contains("Cowork unknown"), "numbers are not Cowork booleans")
+        let desktop = AISignalDecoding.decode(["claude_desktop": [
+            "installed": true, "deployment": "3p", "cowork_enabled": false,
+            "cowork_plugins": ["fixture"], "engine_version": "1.2"
+        ] as [String: Any]])
+        expect(["Cowork off", "Third-party inference", "Plugins fixture", "Engine 1.2"].allSatisfy {
+            desktop.claudeDesktopSummary.contains($0)
+        }, "the detail preserves the reported Cowork state and deployment")
+        expect(AISignalDecoding.decode([:]).claudeDesktopSummary.isEmpty, "legacy signals have no desktop facts")
         parsesCanonicalModelProvenance()
         preservesUnknownLineageBooleansAndRejectsInvalidCountries()
         decodesDiscoveryDiagnosticsAndModelRelevanceMetadata()

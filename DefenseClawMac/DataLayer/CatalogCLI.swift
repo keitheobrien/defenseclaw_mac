@@ -471,6 +471,29 @@ enum CatalogActions {
         return actions
     }
 
+    /// connector_paths.unset_mcp_server explicitly refuses these connectors.
+    static let readOnlyMCPConfigurations: Set<String> = ["amp", "kiro", "zeptoclaw"]
+
+    /// catalog_state.mcp_unset_target_for_connector. Describe the connector's
+    /// expected file, leaving custom homes and workspace resolution to the CLI.
+    static func mcpConfiguration(_ connector: String) -> String {
+        switch connector.lowercased() {
+        case "claudecode": "Claude Code .claude.json or legacy settings.json"
+        case "codex": "Codex config.toml"
+        case "hermes": "Hermes config.yaml"
+        case "cursor": ".cursor/mcp.json"
+        case "devin": "Devin mcp_config.json"
+        case "copilot": "Copilot mcp-config.json or workspace .github/mcp.json"
+        case "antigravity": "Antigravity mcp_config.json (user or workspace)"
+        case "opencode": "opencode.json (user or workspace)"
+        case "openclaw": "the OpenClaw configuration"
+        case "zeptoclaw": "ZeptoClaw settings"
+        case "kiro": "Kiro settings"
+        case "amp": "Amp settings"
+        default: "the connector configuration"
+        }
+    }
+
     static func mcps(_ item: MCPItem) -> [CatalogResourceAction] {
         if item.bundled {
             return [
@@ -484,13 +507,16 @@ enum CatalogActions {
         switch item.status.lowercased() {
         case "blocked":
             actions += [action("unblock", "Unblock", "Remove from the block list", "lock.open"),
-                        action("unset", "Unset", "Remove from the connector configuration", "minus.circle", destructive: true)]
+                        action("unset", "Unset", "Remove this server from \(mcpConfiguration(item.connector)).", "minus.circle", destructive: true)]
         case "allowed":
             actions += [action("block", "Block", "Add to the block list", "nosign"),
-                        action("unset", "Unset", "Remove from the connector configuration", "minus.circle", destructive: true)]
+                        action("unset", "Unset", "Remove this server from \(mcpConfiguration(item.connector)).", "minus.circle", destructive: true)]
         default:
             actions += [action("block", "Block", "Add to the block list", "nosign"),
                         action("allow", "Allow", "Add to the allow list", "checkmark.shield")]
+        }
+        if readOnlyMCPConfigurations.contains(item.connector.lowercased()) {
+            actions.removeAll { $0.verb == "unset" }
         }
         return actions
     }
@@ -854,6 +880,9 @@ enum CatalogDetail {
             ("Connector", item.connector),
             ("Registry", registryBadge(registrySource)),
         ]
+        if !item.bundled && CatalogActions.readOnlyMCPConfigurations.contains(item.connector.lowercased()) {
+            rows.append(("Unset", "Read-only here. Manage this entry in \(CatalogActions.mcpConfiguration(item.connector))."))
+        }
         let severity = item.scan.map { $0.clean ? "CLEAN" : $0.maxSeverity } ?? ""
         if !item.verdict.isEmpty, item.verdict != "-", item.verdict != item.status, item.verdict.uppercased() != severity.uppercased() {
             rows.append(("Verdict", item.verdict))

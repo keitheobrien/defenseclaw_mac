@@ -53,6 +53,10 @@ def cli():
     elif args in (["--version"], ["version"]):
         version_file = root / "runtime-version"
         print("defenseclaw, version " + (version_file.read_text().strip() if version_file.exists() else "1.0.0"))
+    elif args[:2] == ["keys", "list"]:
+        print(json.dumps([{"env_name": "FIXTURE_API_KEY", "requirement": "required", "set": False}]))
+    elif args[:3] == ["setup", "observability", "list"]:
+        print(json.dumps([{"name": "local-observability", "kind": "otlp", "enabled": True, "redaction": "redacted: standard"}]))
     elif args[:1] == ["routing"]:
         if (root / "routing-fail").exists():
             print("Fixture routing unavailable"); sys.exit(1)
@@ -124,7 +128,7 @@ def cli():
     elif args[:1] == ["alerts"]:
         print(json.dumps([{"id": "fixture-alert", "timestamp": "2026-10-12T12:00:00Z", "severity": "HIGH", "action": "block", "target": "fixture tool", "connector": "codex", "details": "Synthetic policy block", "agent_identity_id": "fixture-agent", "decision": "blocked"}]))
     elif args[:2] == ["agent", "identities"]:
-        print(json.dumps({"identities": [{"agent_id": "fixture-agent", "connector": "codex", "user": "fixture", "sessions_seen": 3}], "total": 1}))
+        print(json.dumps({"identities": [{"agent_id": "fixture-agent", "connector": "codex", "user": "fixture", "sessions_seen": 3, "last_seen": "2026-12-12"}], "total": 5, "next_cursor": "more"}))
     elif args[:3] == ["setup", "redaction", "status"]:
         print("Synthetic fixture: default sensitive; no external destinations. No real policy was read.")
     else:
@@ -148,7 +152,9 @@ def serve():
     db.close()
     (root / "gateway.log").write_text("INFO Synthetic gateway ready\nWARN Synthetic fixture warning\n")
     (root / "watchdog.log").write_text("INFO Synthetic watchdog ready\n")
-    signals = [{"product": "Codex", "vendor": "OpenAI", "category": "ai_cli", "detector": "binary", "state": "active", "confidence": 0.95},
+    signals = [{"product": "Claude Desktop", "vendor": "Anthropic", "category": "desktop_app", "detector": "claude_desktop", "state": "active", "confidence": 0.95,
+                "claude_desktop": {"installed": True, "version": "1.2", "deployment": "1p", "cowork_enabled": None}},
+               {"product": "Codex", "vendor": "OpenAI", "category": "ai_cli", "detector": "binary", "state": "active", "confidence": 0.95},
                {"product": "Fixture Models", "vendor": "Fixture", "category": "local_model", "detector": "model_api", "state": "active", "confidence": 0.95,
                 "model": {"id": "fixture/model", "status": "loaded", "format": "gguf", "modality": "text", "relevance": "primary", "owner_application": "Fixture Models", "discovery_confidence": 0.96}}]
     sandbox = {"name": "fixture-codex", "harness": "codex", "phase": "ready", "pack": "open", "profile": "open", "workdir_mode": "copy", "project": str(root), "egress": {"blocked": 1, "destinations": 2}, "hooks": {"tool_calls": 3}}
@@ -161,12 +167,12 @@ def serve():
                         {"name": "local-observability", "kind": "otlp", "enabled": True, "state": "degraded", "signals": ["logs", "traces", "metrics"], "reason": "delivery_failed", "circuit_state": "open",
                          "counters": {"accepted": 20, "delivered": 2, "dropped": 3, "rejected": 4, "retried": 5},
                          "queue": {"items": 6, "max_items": 4096, "bytes": 512, "max_bytes": 1048576}}]}}},
-        "/api/v1/ai-usage": {"enabled": True, "signals": signals, "summary": {"active_signals": 2, "files_scanned": 10, "scanned_at": now}},
+        "/api/v1/ai-usage": {"enabled": True, "signals": signals, "summary": {"active_signals": 3, "files_scanned": 10, "scanned_at": now}},
         "/api/v1/ai-usage/runtime": {"enabled": True, "scanned_at": now, "degraded": True,
             "degraded_reasons": ["shadow egress partially covered: this account only"],
-            "planes": [{"plane": "inference", "name": "inference heartbeat", "running": True, "available": True, "mechanism": "process fixture"},
-                       {"plane": "egress", "name": "shadow egress", "running": True, "available": True, "mechanism": "socket fixture", "reason": "this account only"},
-                       {"plane": "host", "name": "agent actions", "running": False, "available": True, "reason": "not selected in ai_discovery.runtime.planes"}],
+            "planes": [{"plane": "a", "name": "inference heartbeat", "running": True, "available": True, "mechanism": "process fixture"},
+                       {"plane": "b", "name": "shadow egress", "running": True, "available": True, "mechanism": "socket fixture", "reason": "this account only"},
+                       {"plane": "c", "name": "agent actions", "running": False, "available": True, "reason": "not selected in ai_discovery.runtime.planes"}],
             "findings": [], "last_poll": now},
         "/api/v1/sandbox/status": {"enabled": True, "available": True, "running": 1, "sandboxes": 1, "gateway": {"name": "fixture", "workspace": "default", "version": "0.1.3", "driver": "vm"}},
         "/api/v1/sandbox/sandboxes": {"sandboxes": [sandbox]},

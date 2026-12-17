@@ -1088,6 +1088,14 @@ struct SandboxSnapshot: Sendable {
         recentBlocks.filter { sandbox.isEmpty || $0.sandbox == sandbox }
     }
 
+    /// TUI total_count counts a destination once per sandbox across ports.
+    var attentionCount: Int {
+        let destinations = currentBlocks().filter(\.unblockable).map {
+            [$0.sandbox, SandboxFormat.normalizeHost($0.host)]
+        }
+        return asks.count + Set(destinations).count
+    }
+
     /// Why the newest block of `host` (in `sandbox`, when named) happened,
     /// for the unblock dialog (SandboxesPanelModel.block_explanation).
     func blockExplanation(sandbox: String, host: String) -> String {

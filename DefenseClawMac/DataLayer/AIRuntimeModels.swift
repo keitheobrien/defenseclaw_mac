@@ -37,6 +37,21 @@ struct AIRuntimePlane: Identifiable, Sendable, Hashable {
         return !text.contains("not selected") && !text.contains("enable_host_plane")
     }
 
+    /// runtime_state.plane_fix, with a fallback for a CLI without Permissions.
+    var guidance: String {
+        if running && reason.isEmpty { return "" }
+        if plane == "c" && !running {
+            return "Agent actions is optional. It needs an elevated gateway and macOS Endpoint Security access."
+        }
+        if !isSelected { return "Enable inference and egress to monitor this activity." }
+        let sockets = ["lsof", "connection table"].contains { reason.localizedCaseInsensitiveContains($0) }
+        if sockets { return "Review socket access, then poll again." }
+        if !available || running || ["eslogger", "full disk", "privilege", "permission", "tcc"].contains(where: { reason.localizedCaseInsensitiveContains($0) }) {
+            return "Review host permissions for this monitor."
+        }
+        return "This monitor is idle. Check the next poll."
+    }
+
     /// One line an operator can act on. A blind or idle plane always states
     /// why, because a plane rendering as silence is indistinguishable from a
     /// clean host.
@@ -239,6 +254,24 @@ struct AIRuntimeSnapshot: Sendable {
         case "degraded": return "DEGRADED"
         default: return "HEALTHY"
         }
+    }
+
+    /// A successful HTTP response alone is not evidence of coverage.
+    var fullCoverage: Bool {
+        let selected = planes.filter(\.isSelected)
+        return healthState == "healthy" && !selected.isEmpty && selected.allSatisfy { $0.badge == "up" }
+    }
+
+    var coverageExplanation: String {
+        if !enabled { return "Runtime monitoring is off." }
+        if scannedAt == nil { return "Waiting for the first poll. Refresh reads stored results. Poll now starts a new check." }
+        if fullCoverage { return "All selected monitors are running." }
+        if !planes.contains(where: { $0.running }) { return "No monitor reported running. This poll cannot rule out activity." }
+        return "Coverage is limited. Activity outside the monitored scope may be missing."
+    }
+
+    var needsInventoryScan: Bool {
+        enabled && scannedAt != nil && findings.contains { $0.correlation.isUnobserved }
     }
 
     var planesNotRunning: [AIRuntimePlane] { planes.filter { !$0.running } }

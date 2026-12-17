@@ -66,7 +66,12 @@ struct AIRuntimeView: View {
             // reporting clean because it was never able to look is
             // indistinguishable, on a dashboard, from a host that is genuinely
             // clean, so coverage is not something the operator has to go find.
-            if loaded && !unsupported { planeStrip }
+            if loaded && !unsupported && snapshot.enabled {
+                ViewThatFits(in: .vertical) {
+                    planeStrip.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { planeStrip }.frame(maxHeight: 180)
+                }
+            }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout)
@@ -77,9 +82,10 @@ struct AIRuntimeView: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
-            content
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: Binding(get: { permissionsOutput != nil }, set: { if !$0 { permissionsOutput = nil } })) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("defenseclaw agent discovery runtime permissions").font(.headline)
@@ -153,7 +159,8 @@ struct AIRuntimeView: View {
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
-            .disabled(!appState.gatewayReachable || enabling)
+            .disabled(!appState.gatewayReachable || enabling || loading)
+            .help("Read the latest gateway snapshot without starting a poll.")
             // TUI #runtime-permissions: visible while health is degraded or
             // partial, when a plane may lack a host grant.
             if loaded, ["degraded", "partial"].contains(snapshot.healthState),
@@ -174,6 +181,7 @@ struct AIRuntimeView: View {
             .disabled(scanning || enabling || appState.scanInFlight || loading || !loaded || unsupported || error != nil
                       || !snapshot.enabled || !appState.gatewayReachable || !appState.installationMutationsAllowed)
             .disabled(appState.runtimeDiscoveryCommands?.contains("scan") != true)
+            .help("Ask the gateway to collect a new runtime snapshot.")
         }
     }
 
@@ -199,6 +207,19 @@ struct AIRuntimeView: View {
 
     private var planeStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if error == nil && appState.gatewayReachable {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(snapshot.coverageExplanation)
+                    DocsLearnMoreLink(.runtimeCoverage, title: "How coverage works")
+                }
+                .font(.caption)
+                if snapshot.needsInventoryScan {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Some findings lack inventory data. Use Scan Now in AI Discovery to match them.")
+                        DocsLearnMoreLink(.runtimeCorrelation, title: "How matching works")
+                    }.font(.caption)
+                }
+            }
             HStack(spacing: 8) {
                 ForEach(snapshot.planes) { plane in
                     HStack(spacing: 4) {
@@ -223,15 +244,16 @@ struct AIRuntimeView: View {
             // a tooltip. A blind plane rendering as a grey dot is the failure
             // mode this whole subsystem exists to prevent.
             ForEach(snapshot.planes.filter { !$0.running || !$0.reason.isEmpty }) { plane in
-                Text(plane.summary)
-                    .font(.caption2)
+                let hint = error == nil && appState.gatewayReachable ? plane.guidance : ""
+                Text(hint.isEmpty ? plane.summary : "\(plane.summary)  \(hint)")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             ForEach(Array(snapshot.degradedReasons.enumerated()), id: \.offset) { _, reason in
                 Text(reason).font(.caption2).foregroundStyle(.secondary)
             }
             if ["degraded", "partial"].contains(snapshot.healthState) {
-                DocsLearnMoreLink(.runtimeGrants, title: "About Host Grants")
+                DocsLearnMoreLink(.runtimeGrants, title: "Check host permissions")
                     .font(.caption2)
             }
             // Plane D (runtime 1.0.13): the CLI's coverage line
@@ -284,16 +306,17 @@ struct AIRuntimeView: View {
             ContentUnavailableView(
                 "No poll yet",
                 systemImage: "clock",
-                description: Text("The runtime planes have not completed a poll.")
+                description: Text("Findings will appear here once monitoring reports results.")
             )
         } else if filtered.isEmpty && !snapshot.findings.isEmpty {
             ContentUnavailableView.search(text: search)
         } else if filtered.isEmpty {
             ContentUnavailableView(
-                "No findings",
-                systemImage: "checkmark.shield",
-                description: Text("Nothing at or above the reporting floor. Coverage is shown above — "
-                                  + "\"nothing found\" and \"nothing could be looked at\" are different results.")
+                error != nil || !appState.gatewayReachable ? "Last poll had no findings" :
+                    (snapshot.fullCoverage ? "No findings" : "No findings with limited coverage"),
+                systemImage: snapshot.fullCoverage && error == nil && appState.gatewayReachable
+                    ? "checkmark.shield" : "exclamationmark.shield",
+                description: Text("No observed activity reached the reporting threshold.")
             )
         } else {
             HSplitView {
