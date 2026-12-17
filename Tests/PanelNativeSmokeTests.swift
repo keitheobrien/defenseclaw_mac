@@ -149,10 +149,10 @@ struct PanelNativeSmokeTests {
                 await check("")
                 precondition(state.appUpdateCheckFailed)
                 await show("updater-failed", AnyView(AppSettingsView()))
-                await check("1.1.43")
-                precondition(!state.appUpdateCheckFailed && state.availableUpdate?.version == "1.1.43")
+                await check("1.1.45")
+                precondition(!state.appUpdateCheckFailed && state.availableUpdate?.version == "1.1.45")
                 state.updateBannerDismissed = true
-                await check("1.1.43")
+                await check("1.1.45")
                 precondition(!state.updateBannerDismissed)
                 await show("updater-available", AnyView(AppSettingsView()))
                 print("PASS all native panel/form renders completed")

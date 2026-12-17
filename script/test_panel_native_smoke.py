@@ -39,7 +39,7 @@ fixture_binary = app_bundle / "Contents/MacOS" / fixture_name
 if original_binary != fixture_binary:
     original_binary.rename(fixture_binary)
 if sys.argv[1:] == ["--run-updater-gui"]:
-    info["CFBundleShortVersionString"] = "1.1.42"
+    info["CFBundleShortVersionString"] = "1.1.44"
 info["CFBundleExecutable"] = fixture_name
 info["CFBundleName"] = fixture_name
 info["CFBundleDisplayName"] = fixture_name
