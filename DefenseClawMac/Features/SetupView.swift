@@ -278,7 +278,7 @@ struct SetupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(12)
-            .frame(minHeight: 108)
+            .frame(minHeight: 108, maxHeight: .infinity, alignment: .topLeading)
             .background(Cisco.surfacePanel, in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
@@ -327,7 +327,7 @@ struct SetupView: View {
                                 Text(group.caption).font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 12)], spacing: 12) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 12, alignment: .top)], spacing: 12) {
                             ForEach(group.wizards) { wizard in
                                 wizardTile(wizard, inputs: inputs)
                             }
