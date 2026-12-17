@@ -189,8 +189,9 @@ struct MainWindow: View {
             return false
         }()
         let showUpdate = appState.availableUpdate != nil && !appState.updateBannerDismissed
+            && !appState.appUpdateCheckFailed
         let showRuntime = appState.availableRuntimeUpdate != nil && !appState.runtimeBannerDismissed
-            && !appState.runtimeUpdateNoticeSuppressed
+            && !appState.runtimeUpdateNoticeSuppressed && !appState.runtimeUpdateCheckFailed
         if showToken || showUpdate || showRuntime || Self.previewBanners {
             VStack(spacing: 6) {
                 if showToken || Self.previewBanners { tokenBanner }

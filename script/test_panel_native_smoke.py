@@ -10,8 +10,8 @@ import sys
 import tempfile
 import time
 
-if sys.argv[1:] not in (["--run-gui"], ["--run-sandbox-gui"], ["--run-upgrade-gui"], ["--run-opencode-upgrade-gui"], ["--run-inspection-gui"], ["--run-runtime1010-gui"]):
-    print("SKIP PanelNativeSmokeTests: use --run-gui, --run-sandbox-gui, --run-upgrade-gui, --run-opencode-upgrade-gui, --run-inspection-gui, or --run-runtime1010-gui in a macOS desktop session.")
+if sys.argv[1:] not in (["--run-gui"], ["--run-updater-gui"], ["--run-sandbox-gui"], ["--run-upgrade-gui"], ["--run-opencode-upgrade-gui"], ["--run-inspection-gui"], ["--run-runtime1010-gui"]):
+    print("SKIP PanelNativeSmokeTests: use --run-gui, --run-updater-gui, --run-sandbox-gui, --run-upgrade-gui, --run-opencode-upgrade-gui, --run-inspection-gui, or --run-runtime1010-gui in a macOS desktop session.")
     sys.exit(0)
 repo = Path(__file__).resolve().parent.parent
 root = Path(tempfile.mkdtemp(prefix="defenseclawmac-panel-tests-"))
@@ -38,6 +38,8 @@ original_binary = app_bundle / "Contents/MacOS" / info["CFBundleExecutable"]
 fixture_binary = app_bundle / "Contents/MacOS" / fixture_name
 if original_binary != fixture_binary:
     original_binary.rename(fixture_binary)
+if sys.argv[1:] == ["--run-updater-gui"]:
+    info["CFBundleShortVersionString"] = "1.1.42"
 info["CFBundleExecutable"] = fixture_name
 info["CFBundleName"] = fixture_name
 info["CFBundleDisplayName"] = fixture_name
@@ -61,6 +63,8 @@ try:
     env.update(DEFENSECLAW_HOME=str(fixture_root), DEFENSECLAW_CONFIG=str(fixture_root / "config.yaml"),
                DEFENSECLAW_VENV=os.environ.get("DEFENSECLAW_TEST_VENV", str(repo.parent / "defenseclaw/.venv")), PYTHONDONTWRITEBYTECODE="1",
                PARITY_SCREENSHOTS=str(root / "screenshots"))
+    if sys.argv[1:] == ["--run-updater-gui"]:
+        env["PARITY_UPDATER_ONLY"] = "1"
     if sys.argv[1:] == ["--run-runtime1010-gui"]:
         env["PARITY_RUNTIME1010_ONLY"] = "1"
     if sys.argv[1:] == ["--run-inspection-gui"]:

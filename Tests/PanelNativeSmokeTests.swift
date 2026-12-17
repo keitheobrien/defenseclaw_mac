@@ -3,6 +3,26 @@
 import AppKit
 import SwiftUI
 
+private final class FixtureReleaseProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        precondition(url.host == "api.github.com" && url.path.contains(UpdateChecker.repo))
+        let fixture = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DEFENSECLAW_HOME"]!)
+        let version = try! String(contentsOf: fixture.appendingPathComponent("app-version"), encoding: .utf8)
+        let reply = HTTPURLResponse(url: url, statusCode: version.isEmpty ? 503 : 200, httpVersion: nil, headerFields: nil)!
+        let name = "DefenseClawMac-\(version).zip"
+        let asset = ["name": name, "digest": "sha256:" + String(repeating: "a", count: 64),
+                     "browser_download_url": "https://example.invalid/" + name]
+        let body = try! JSONSerialization.data(withJSONObject: ["tag_name": "v" + version, "assets": [asset]])
+        client!.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: body)
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @main
 struct PanelNativeSmokeTests {
     @MainActor static func main() {
@@ -12,7 +32,10 @@ struct PanelNativeSmokeTests {
         if ProcessInfo.processInfo.environment["PARITY_UPGRADE_ONLY"] == "1" {
             precondition(FileManager.default.homeDirectoryForCurrentUser.path == ProcessInfo.processInfo.environment["HOME"], "upgrade test must use only the disposable home")
         }
-        let state = AppState(gatewayListenerTrust: { _ in true }, runtimeUpgradeAgents: {
+        let updaterOnly = ProcessInfo.processInfo.environment["PARITY_UPDATER_ONLY"] == "1"
+        let config = URLSessionConfiguration.ephemeral
+        if updaterOnly { config.protocolClasses = [FixtureReleaseProtocol.self] }
+        let state = AppState(updater: UpdateChecker(session: URLSession(configuration: config)), gatewayListenerTrust: { _ in true }, runtimeUpgradeAgents: {
             guard let home = ProcessInfo.processInfo.environment["DEFENSECLAW_HOME"] else { return [] }
             let fixture = URL(fileURLWithPath: home)
             guard FileManager.default.fileExists(atPath: fixture.appendingPathComponent("opencode-running").path) else { return [] }
@@ -112,6 +135,31 @@ struct PanelNativeSmokeTests {
             fflush(stdout)
         }
         Task { @MainActor in
+            if updaterOnly {
+                let fixture = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DEFENSECLAW_HOME"]!)
+                @MainActor func check(_ version: String) async {
+                    try! Data(version.utf8).write(to: fixture.appendingPathComponent("app-version"))
+                    await state.checkForMacAppUpdate(force: true)
+                    precondition(state.upgradeState == .idle && state.activity.entries.isEmpty)
+                }
+                state.selectedSettingsTab = .general
+                await check(UpdateChecker.currentVersion)
+                precondition(state.availableUpdate == nil && state.publishedAppVersion == UpdateChecker.currentVersion)
+                await show("updater-current", AnyView(AppSettingsView()))
+                await check("")
+                precondition(state.appUpdateCheckFailed)
+                await show("updater-failed", AnyView(AppSettingsView()))
+                await check("1.1.43")
+                precondition(!state.appUpdateCheckFailed && state.availableUpdate?.version == "1.1.43")
+                state.updateBannerDismissed = true
+                await check("1.1.43")
+                precondition(!state.updateBannerDismissed)
+                await show("updater-available", AnyView(AppSettingsView()))
+                print("PASS all native panel/form renders completed")
+                fflush(stdout)
+                app.terminate(nil)
+                return
+            }
             await state.pulse()
             await state.pulse()
             let version = await state.runCommand(title: "Fixture version check", arguments: ["--version"],
