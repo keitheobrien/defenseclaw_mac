@@ -984,6 +984,61 @@ enum JudgeHistoryColumns {
 /// Reads of a canonical record body (`payload_json`, or the projected
 /// record's `body`), as the TUI's services/v8_event_history.py does.
 enum CanonicalPayload {
+    /// Gateway v8 normally carries the normalized action. Also recognize
+    /// Agent Inspect enum spellings in forwarded records. Never infer an
+    /// enforced block from a raw action or a profile result alone.
+    static func inspectionAction(_ value: String) -> String {
+        let action = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "action_block": return "block"
+        case "action_allow": return "allow"
+        case "action_redact", "redact": return "alert"
+        default: return action
+        }
+    }
+
+    static func inspectionFacts(_ body: [String: Any]) -> [(String, String)] {
+        var pairs: [(String, String)] = []
+        // The v2 surface URN includes the device CMID. Show only the product.
+        // Resolution describes the identity, not proof a request used v2.
+        let surface = body["defenseclaw.agent.surface_id"] as? String ?? body["agent_surface_id"] as? String
+        if let surface, surface.hasPrefix("urn:cisco:defenseclaw:v1:cmid:"),
+           let marker = surface.range(of: ":product:") {
+            let product = String(surface[marker.upperBound...])
+            if product.range(of: #"^[a-z0-9-]+\.[a-z0-9.-]{1,60}$"#, options: .regularExpression) != nil {
+                pairs.append(("Agent product", product))
+            }
+        }
+        if let resolution = body["defenseclaw.agent.avc.resolution"] as? String,
+           ["resolved", "ambiguous", "unresolved"].contains(resolution) {
+            pairs.append(("Surface identity", resolution))
+        }
+        if let summary = profileSummary(body["defenseclaw.guardrail.ssp_profile_results"]) {
+            pairs.append(("Agent Inspect profiles", summary))
+        }
+        return pairs
+    }
+
+    /// Keep only the action totals. Names, detected entities and profile IDs
+    /// do not belong in the summary, and a profile is not the final verdict.
+    static func profileSummary(_ value: Any?) -> String? {
+        guard let text = value as? String, text.utf8.count <= 32 * 1024,
+              let rows = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]],
+              (1...256).contains(rows.count) else { return nil }
+        let actions = ["BLOCK", "ALLOW", "SKIPPED"]
+        var counts: [String: Int] = [:]
+        for row in rows {
+            guard row["agent_control.profile_type"] as? String == "SSP_PROFILE",
+                  let ids = row["agent_control.profile_ids"] as? [String], !ids.isEmpty,
+                  let action = row["agent_control.profile.action"] as? String, actions.contains(action)
+            else { return nil }
+            counts[action, default: 0] += 1
+        }
+        return actions.compactMap { action in
+            counts[action].map { "\(action.lowercased()) \($0)" }
+        }.joined(separator: " · ")
+    }
+
     /// payload_text: the first key holding a non-empty string or a number
     /// (a boolean reads "true" / "false"), trimmed; "" when none does.
     static func text(_ payload: [String: Any], _ keys: [String]) -> String {

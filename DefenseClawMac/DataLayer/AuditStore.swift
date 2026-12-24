@@ -403,7 +403,7 @@ actor AuditStore {
     /// details would list every allow row, which carries would_block=false.
     private func blockEventWhere(_ columns: Set<String>) -> String {
         var parts = [
-            "(action = 'connector-hook' AND (' ' || COALESCE(details, '')) LIKE '% action=block%')",
+            "(action = 'connector-hook' AND ((' ' || COALESCE(details, '')) LIKE '% action=block%' OR (' ' || COALESCE(details, '')) LIKE '% action=action_block%'))",
             "action LIKE '%block%'", "action LIKE '%deny%'", "action LIKE '%quarantine%'", "action LIKE '%reject%'",
         ]
         if columns.contains("enforced") { parts.insert("COALESCE(enforced, 0) = 1", at: 0) }
@@ -413,7 +413,7 @@ actor AuditStore {
                 (action IN ('hook_decision', 'guardrail-verdict')
                  AND CASE WHEN json_valid(COALESCE(\(body), ''))
                           THEN LOWER(COALESCE(json_extract(\(body), '$."defenseclaw.guardrail.effective_action"'), ''))
-                     END = 'block')
+                     END IN ('block', 'action_block'))
                 """)
         }
         return "(" + parts.joined(separator: " OR ") + ")"
@@ -429,6 +429,11 @@ actor AuditStore {
         switch preset {
         case .all:
             return nil
+        case .emergencyStop:
+            return """
+                (action GLOB 'emergency-stop-*' OR action GLOB 'emergency_stop.*'
+                 OR instr(details, 'EMERGENCY-STOP') > 0 OR instr(details, 'EMERGENCY_STOP') > 0)
+                """
         case .actionable:
             return Self.actionableEventWhere
         case .blocks:

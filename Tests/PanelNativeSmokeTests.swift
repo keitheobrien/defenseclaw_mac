@@ -101,25 +101,40 @@ struct PanelNativeSmokeTests {
             let nativeTables = tables(host)
             if name == "palette" {
                 let commands = CommandRegistry.paletteCommands(supportedSetupCommands: state.runtimeSetupCommands,
-                                                               supportedRuntimeCommands: state.runtimeDiscoveryCommands)
+                                                               supportedRuntimeCommands: state.runtimeDiscoveryCommands,
+                                                               runtimeVersion: state.installedRuntimeVersion,
+                                                               rootCommands: state.runtimeRootCommands)
                 let index = commands.firstIndex { $0.arguments == ["version"] }!
                 let table = nativeTables.first!
-                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                // The first palette row is the free-form command editor.
+                table.scrollRowToVisible(index + 1)
+                try? await Task.sleep(for: .milliseconds(250))
+                table.selectRowIndexes(IndexSet(integer: index + 1), byExtendingSelection: false)
                 try? await Task.sleep(for: .milliseconds(500))
                 let button = accessibilityNodes(host).first {
                     ($0.accessibilityAttributeValue(.role) as? String) == "AXButton"
-                        && ($0.accessibilityAttributeValue(.title) as? String) == "Run"
+                        && ($0.accessibilityAttributeValue(.identifier) as? String) == "palette-run-version"
                 }
+                precondition(table.selectedRow == index + 1, "select the version command")
+                let priorIDs = Set(state.activity.entries.map(\.id))
                 if let button {
-                    let count = state.activity.entries.count
                     button.accessibilityPerformAction(.press)
-                    try? await Task.sleep(for: .seconds(2))
-                    precondition(state.activity.entries.count > count, "palette version action must reach Activity")
-                    capture("palette-version", host)
-                    print("PASS palette version button executed and recorded in Activity")
                 } else {
-                    print("NOT TESTED palette Run button: native accessibility button was unavailable")
+                    // Some macOS versions omit the split view's detail pane
+                    // from the in-process AX tree. Use Run's Return shortcut.
+                    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                characters: "\r", charactersIgnoringModifiers: "\r",
+                                                isARepeat: false, keyCode: 36)!
+                    precondition(window.performKeyEquivalent(with: event), "palette default action must be reachable")
                 }
+                try? await Task.sleep(for: .seconds(2))
+                capture("palette-version", host)
+                precondition(state.activity.entries.contains {
+                    !priorIDs.contains($0.id) && $0.title == "version" && $0.status == .succeeded
+                }, "palette version action must reach Activity")
+                print("PASS palette version executed via \(button == nil ? "Return" : "AX") and recorded in Activity")
             }
             for table in nativeTables where table.numberOfRows > 0 {
                 window.makeFirstResponder(table)
@@ -493,7 +508,22 @@ struct PanelNativeSmokeTests {
                 app.terminate(nil)
                 return
             }
-            state.installedRuntimeVersion = "1.0.13"
+            state.installedRuntimeVersion = "1.0.14"
+            state.runtimeRootCommands = ["emergency-stop", "version"]
+            await show("palette", AnyView(CommandPaletteView()))
+            var managedHealth = HealthSnapshot()
+            managedHealth.subsystems = [.init(name: "guardrail", state: "running", detail: nil,
+                                               details: ["inspection_available": "true", "inspection_verified": "false"])]
+            managedHealth.observabilityRows = ["activity", "control"].map {
+                .init(name: "managed-ai-defense-ao-\($0)", target: "v8", scope: "process", kind: "otlp",
+                      state: "healthy", signals: "traces", routing: "", endpoint: "")
+            }
+            await show("agent-inspect-v2", AnyView(AIDefenseStatusCard(
+                inspection: .managedV2, health: managedHealth, reachable: true
+            ).frame(width: 620).padding()))
+            let stop = try! await EmergencyStopStatus.decode(state.gateway.emergencyStopData())
+            precondition(stop.active && stop.strictestMode == "halt" && stop.activeDirectives?.count == 1)
+            await show("emergency-stop", AnyView(EmergencyStopSheet(status: stop, refresh: {})))
             await state.refreshAlerts()
             let panels: [(PanelID, AnyView)] = [
                 (.overview, AnyView(OverviewView())), (.alerts, AnyView(AlertsView())),
@@ -553,7 +583,6 @@ struct PanelNativeSmokeTests {
                 await show("wizard-\(index)", AnyView(WizardSheet(wizard: wizard)))
             }
             await show("redaction", AnyView(RedactionPolicySheet()))
-            await show("palette", AnyView(CommandPaletteView()))
             print("PASS all native panel/form renders completed")
             fflush(stdout)
             app.terminate(nil)

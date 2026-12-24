@@ -312,6 +312,9 @@ struct SetupView: View {
                         }
                     }.font(.callout)
                 }
+                if !appState.installationMutationsAllowed {
+                    AIDefenseInspectionView()
+                }
                 setupDetails.font(.callout)
                 if !wizardSearch.isEmpty, wizardGroups.isEmpty {
                     Text("No setup areas match “\(wizardSearch)”.")
@@ -650,7 +653,11 @@ struct WizardSheet: View {
                     .help("Close")
                     .accessibilityLabel("Close")
             }
-            Text(wizard.blurb).font(.caption).foregroundStyle(.secondary)
+            if wizard.id == "ai-defense" {
+                AIDefenseInspectionView()
+            } else {
+                Text(wizard.blurb).font(.caption).foregroundStyle(.secondary)
+            }
             // The task's own readiness checks that need attention, with the
             // command that fixes each (the TUI task detail).
             if phase == .form {
@@ -673,7 +680,7 @@ struct WizardSheet: View {
         .padding(18)
         // The longer forms (Sandbox, Guardrail, LLM) get a taller sheet.
         .frame(width: wizard.id == "sandbox" ? 640 : 560,
-               height: wizard.id == "sandbox" ? 640 : (wizard.fields.count > 16 ? 600 : 480))
+               height: wizard.id == "sandbox" ? 640 : (wizard.id == "ai-defense" || wizard.fields.count > 16 ? 600 : 480))
         .onAppear {
             for field in effectiveFields where values[field.key] == nil {
                 values[field.key] = field.defaultValue

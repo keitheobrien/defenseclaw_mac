@@ -27,7 +27,7 @@ import Foundation
 /// The Audit view chips (audit.py AUDIT_COMMON_FILTER_LABELS), plus the
 /// default view that hides routine rows.
 enum AuditPreset: String, CaseIterable, Identifiable, Sendable {
-    case actionable, all, risk, blocks, scans, credentials
+    case actionable, all, risk, blocks, scans, credentials, emergencyStop = "emergency-stop"
 
     var id: String { rawValue }
 
@@ -39,6 +39,7 @@ enum AuditPreset: String, CaseIterable, Identifiable, Sendable {
         case .blocks: "Blocks"
         case .scans: "Scans"
         case .credentials: "Credentials"
+        case .emergencyStop: "Emergency Stop"
         }
     }
 
@@ -93,6 +94,9 @@ enum AuditPresentation {
         guard let value = body[key], !(value is NSNull) else {
             return (key.hasSuffix("decision") || key.hasSuffix("effective_action")) ? "none" : ""
         }
+        if key == "defenseclaw.guardrail.effective_action" || key == "defenseclaw.guardrail.decision" {
+            return CanonicalPayload.inspectionAction(CanonicalPayload.text(body, key))
+        }
         if let list = value as? [Any] {
             return list.map { String(describing: $0) }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -117,6 +121,11 @@ enum AuditPresentation {
         ("ACP method", ["defenseclaw.acp.method"]),
         ("ACP client", ["defenseclaw.acp.client"]),
         ("Hook", ["defenseclaw.hook.event"]),
+        ("Emergency action", ["defenseclaw.emergency_stop.action"]),
+        ("Emergency mode", ["defenseclaw.emergency_stop.mode"]),
+        ("Layer", ["defenseclaw.emergency_stop.layer"]),
+        ("Layer state", ["defenseclaw.emergency_stop.layer_state"]),
+        ("Count", ["defenseclaw.emergency_stop.count"]),
     ]
 
     /// audit.py::_structured_fact_pairs. "none" is a placeholder (no verdict
@@ -129,6 +138,7 @@ enum AuditPresentation {
             if label == "Mode", value.lowercased() == "enforce" { value = "action" }
             if !value.isEmpty { pairs.append((label, value)) }
         }
+        pairs += CanonicalPayload.inspectionFacts(body)
         return pairs
     }
 
@@ -258,6 +268,9 @@ enum AuditPresentation {
         switch preset {
         case .all:
             return true
+        case .emergencyStop:
+            return action.hasPrefix("emergency-stop-") || action.hasPrefix("emergency_stop.")
+                || event.details.contains("EMERGENCY-STOP") || event.details.contains("EMERGENCY_STOP")
         case .actionable:
             return !isLowSignal(event, body: body)
         case .risk:

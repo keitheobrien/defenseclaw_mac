@@ -903,6 +903,11 @@ actor CLIRunner {
         protected: [String: String] = [:]
     ) -> [String: String] {
         var result = environment
+        // 1.0.14 compares the gateway's canonical resource to its OTel SDK
+        // resource. Extra attributes inherited from a terminal or launcher
+        // break inspection span registration. Leave the selected runtime's
+        // own config and explicitly supplied environment intact.
+        result.removeValue(forKey: "OTEL_RESOURCE_ATTRIBUTES")
         let inherited = (environment["PATH"] ?? "")
             .split(separator: ":")
             .map(String.init)

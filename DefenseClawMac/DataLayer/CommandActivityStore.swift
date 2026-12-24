@@ -71,6 +71,7 @@ struct CommandActivityEntry: Identifiable, Sendable {
         ) -> Rerun? {
             guard !hasStandardInput, !hasEnvironment, !summarizedOutput, !arguments.isEmpty,
                   !["upgrade", "rollback"].contains(arguments[0]),
+                  !(mutation && arguments[0] == "emergency-stop"),
                   !CommandLineModel.carriesSecret([binary] + arguments),
                   // Anything the Activity line itself had to redact.
                   CommandLineModel.maskedArguments([binary] + arguments) == [binary] + arguments else { return nil }

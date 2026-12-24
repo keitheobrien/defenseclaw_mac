@@ -178,6 +178,17 @@ final class AppState {
     /// first word a command typed into the palette may use (the TUI's
     /// `_root_click_commands`). nil until the runtime is probed.
     var runtimeRootCommands: Set<String>?
+
+    var secureClientInstallation: Bool {
+        let raw = config.raw
+        return OperatorAssetLists.enterpriseProfile(raw: raw, environment: ProcessInfo.processInfo.environment) == "secure_client"
+            || (installationContext.configURL.path == InstallationContext.managedConfigPath
+                && raw["enterprise.profile"]?.string == nil)
+    }
+
+    var availableRootCommands: Set<String>? {
+        secureClientInstallation ? runtimeRootCommands?.subtracting(["emergency-stop"]) : runtimeRootCommands
+    }
     /// In-window results of menu actions (the TUI's toasts), newest last.
     var toasts: [AppToast] = []
     var runtimeVersionCheckInProgress = false
@@ -3114,7 +3125,7 @@ final class AppState {
             rows.append(.init(label: "LLM model", value: model))
         }
         if let endpoint = config.aiDefenseEndpoint?.nonEmpty {
-            rows.append(.init(label: "AI Defense", value: endpoint))
+            rows.append(.init(label: "AI Defense origin", value: GatewayClient.redactEndpoint(endpoint, hidePath: true)))
         }
         return rows
     }

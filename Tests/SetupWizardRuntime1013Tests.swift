@@ -107,6 +107,19 @@ enum EmittedArgv {
 
 extension SetupDefinitionsParityTests {
     static func runRuntime1013WizardTests() {
+        var cloud = OpenedForm("ai-defense", yaml([
+            "cisco_ai_defense": ["endpoint": "https://eu.api.inspect.aidefense.security.cisco.com",
+                                 "api_key_env": "REGIONAL_KEY", "timeout_ms": "6400"],
+            "guardrail": ["scanner_mode": "remote"]
+        ]))
+        expect(cloud.validation == nil && cloud.commands[0].contains("REGIONAL_KEY")
+               && cloud.commands[0].contains("https://eu.api.inspect.aidefense.security.cisco.com")
+               && cloud.commands[0].contains("6400") && cloud.commands[0].contains("remote"),
+               "opening AI Defense preserves the selected region, environment name, timeout and cloud mode")
+        cloud.set(["endpoint": "https://example.invalid/api/v2/inspect/agent"])
+        expect(cloud.validation != nil, "the gateway, not the API key field, selects inspection paths")
+        cloud.set(["endpoint": "https://example.invalid", "api-key-env": "not a name"])
+        expect(cloud.validation != nil, "a credential cannot be entered in place of the env name")
         gatewayOpensOnTheConfiguredGatewayAndSendsOnlyChanges()
         connectorKeepsTheConfiguredScannerMode()
         guardrailUntouchedRunSendsNothing()

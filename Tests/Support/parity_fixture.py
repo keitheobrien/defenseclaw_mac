@@ -167,6 +167,12 @@ def serve():
                         {"name": "local-observability", "kind": "otlp", "enabled": True, "state": "degraded", "signals": ["logs", "traces", "metrics"], "reason": "delivery_failed", "circuit_state": "open",
                          "counters": {"accepted": 20, "delivered": 2, "dropped": 3, "rejected": 4, "retried": 5},
                          "queue": {"items": 6, "max_items": 4096, "bytes": 512, "max_bytes": 1048576}}]}}},
+        "/api/v1/emergency-stop": {
+            "active": True, "invalid": False, "enabled": True, "epoch": 3, "strictest_mode": "halt",
+            "layers": {"sandbox": "auto", "process": "auto", "kernel": "auto", "egress": "off"},
+            "signed_inbox": False,
+            "active_directives": [{"directive": {"id": "fixture-stop", "mode": "halt", "scope": {"connectors": ["codex"]}}}],
+        },
         "/api/v1/ai-usage": {"enabled": True, "signals": signals, "summary": {"active_signals": 3, "files_scanned": 10, "scanned_at": now}},
         "/api/v1/ai-usage/runtime": {"enabled": True, "scanned_at": now, "degraded": True,
             "degraded_reasons": ["shadow egress partially covered: this account only"],
