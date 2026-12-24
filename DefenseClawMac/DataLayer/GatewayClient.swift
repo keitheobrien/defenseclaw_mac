@@ -727,6 +727,10 @@ actor GatewayClient {
         return snap
     }
 
+    func emergencyStopData() async throws -> Data {
+        try await request("GET", "/api/v1/emergency-stop")
+    }
+
     func aiRuntime() async throws -> AIRuntimeSnapshot {
         let json = try await getJSON("/api/v1/ai-usage/runtime")
         guard let object = json as? [String: Any],

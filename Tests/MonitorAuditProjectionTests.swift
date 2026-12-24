@@ -58,6 +58,11 @@ enum MonitorAuditProjectionTests {
                "a plain allow is an allow")
         expect(hook("connector=claudecode result=ok action=allow raw_action=alert severity=MEDIUM mode=observe") == .alert,
                "an allow whose raw action was alert is a warning")
+        expect(hook("action=ACTION_BLOCK mode=action") == .block && hook("action=ACTION_BLOCK mode=observe") == .alert,
+               "Agent Inspect actions respect observe mode")
+        expect(hook("action=ACTION_ALLOW raw_action=ACTION_BLOCK") == .alert
+               && hook("action=ACTION_REDACT") == .alert && hook("action=ACTION_ALLOW") == .allow,
+               "raw blocks and redact outcomes are warnings")
         expect(hook("action=block mode=action") == .block, "a block outside observe mode is a block")
         expect(hook("action=block mode=observe") == .alert, "a block in observe mode is a would-block")
         expect(hook("action=allow would_block=true") == .alert, "would_block=true is a warning")
@@ -272,6 +277,15 @@ enum MonitorAuditProjectionTests {
         expect(event("enforced").enforced && !event("lifecycle").enforced, "the enforced column is decoded")
         expect(event("finding").traceID == "trace-finding" && event("finding").requestID == "req-finding" && event("finding").sessionID == "sess",
                "correlation ids are decoded")
+        execute(url, "INSERT INTO audit_events VALUES " + [
+            row("stop", 16, action: "emergency-stop-engage"),
+            row("refused", 17, action: "connector-hook", details: "rule_id=EMERGENCY_STOP"),
+            row("otel", 18, action: "emergency_stop.state_changed"),
+            row("summary", 19, action: "emergency_stop.enforcement_summary"),
+            row("other", 20, action: "sandbox-stop")
+        ].joined(separator: ",\n") + ";")
+        expect(await ids(.emergencyStop) == ["summary", "otel", "refused", "stop"],
+               "Emergency Stop includes native, telemetry and rule rows only")
         await store.close()
     }
 
@@ -302,6 +316,20 @@ enum MonitorAuditProjectionTests {
         expect(facts.first { $0.0 == "Mode" }?.1 == "action" && facts.first { $0.0 == "Rules" }?.1 == "SEC-AWS-KEY, PATH-SSH"
                && facts.first { $0.0 == "Would block" }?.1 == "yes",
                "enforce reads action, rule lists are joined, booleans read yes")
+        let profiles = #"[{"agent_control.profile_type":"SSP_PROFILE","agent_control.profile_ids":["fixture"],"agent_control.profile.action":"BLOCK"}]"#
+        let inspect = AuditPresentation.structuredFactPairs([
+            "defenseclaw.agent.surface_id": "urn:cisco:defenseclaw:v1:cmid:fixture-device:product:openai.codex",
+            "defenseclaw.agent.avc.resolution": "resolved",
+            "defenseclaw.guardrail.ssp_profile_results": profiles,
+            "defenseclaw.guardrail.rule_ids": ["CISCO-ACCESS-POLICY-DENY"],
+            "defenseclaw.guardrail.effective_action": "block"
+        ])
+        expect(inspect.map(\.1) == ["block", "CISCO-ACCESS-POLICY-DENY", "openai.codex", "resolved", "block 1"],
+               "v2 summary shows enforcement, product and profile outcomes without the device or profile IDs")
+        expect(CanonicalPayload.profileSummary("[]") == nil
+               && CanonicalPayload.profileSummary(profiles.replacingOccurrences(of: "BLOCK", with: "UNKNOWN")) == nil
+               && CanonicalPayload.profileSummary(String(repeating: " ", count: 32769) + profiles) == nil,
+               "invalid or oversized profile evidence is not presented as a verdict")
         let deduplicated = AuditPresentation.factPairs(native, body: body, detailLabels: ["Decision", "Enforcement mode", "Hook event"])
         expect(deduplicated.map(\.0) == ["Would block", "Rules", "Reason"],
                "a fact the row's own details already state is not repeated")

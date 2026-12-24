@@ -42,6 +42,7 @@ struct CommandPaletteView: View {
     /// is exactly what runs.
     private struct PendingRun: Identifiable {
         let id = UUID()
+        let generation: Int
         var title: String
         var binary: String
         var arguments: [String]
@@ -64,7 +65,8 @@ struct CommandPaletteView: View {
         CommandRegistry.paletteCommands(
             supportedSetupCommands: appState.runtimeSetupCommands,
             supportedRuntimeCommands: appState.runtimeDiscoveryCommands,
-            runtimeVersion: appState.installedRuntimeVersion
+            runtimeVersion: appState.installedRuntimeVersion,
+            rootCommands: appState.availableRootCommands
         )
     }
 
@@ -90,7 +92,7 @@ struct CommandPaletteView: View {
     /// command list, or — before the runtime has been probed — the commands
     /// the registry already names.
     private var rootCommands: Set<String> {
-        appState.runtimeRootCommands
+        appState.availableRootCommands
             ?? Set(CommandRegistry.all.filter { $0.binary == "defenseclaw" }.compactMap(\.arguments.first))
     }
 
@@ -134,7 +136,7 @@ struct CommandPaletteView: View {
             if selectedID == Self.commandLineID {
                 commandLineDetail
             } else if let command = selected {
-                commandDetail(command)
+                commandDetail(command).id(command.id)
             } else {
                 DCEmptyState(title: "Select a command", message: "Search or choose a command from the list.", systemImage: "command")
             }
@@ -264,11 +266,15 @@ struct CommandPaletteView: View {
                 Spacer()
                 if !command.requiresTerminal {
                     Button {
-                        requestRun(command)
+                        // SwiftUI can retain the previous row's Return action
+                        // while switching selections. Resolve the visible command now.
+                        guard let current = selected, !current.requiresTerminal else { return }
+                        requestRun(current)
                     } label: {
                         Label(risk == .destructive ? "Review and Run" : "Run", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("palette-run-\(command.title)")
                     .tint(risk == .destructive ? Cisco.red : Cisco.blue)
                     .keyboardShortcut(.defaultAction)
                     .disabled(
@@ -371,6 +377,7 @@ struct CommandPaletteView: View {
             return
         }
         let run = PendingRun(
+            generation: appState.installationGeneration,
             title: command.title, binary: command.binary, arguments: moved.arguments,
             environment: moved.environment, standardInput: plan.standardInput,
             category: command.category, risk: risk,
@@ -497,13 +504,14 @@ struct CommandPaletteView: View {
     }
 
     private func requestTypedRun() {
-        guard !running, typedCommandRunnable, case .success(let typed)? = typedCommand else { return }
+        guard selectedID == Self.commandLineID, !running, typedCommandRunnable, case .success(let typed)? = typedCommand else { return }
         if typed.binary == "defenseclaw", typed.arguments == ["setup"] {
             openSetupPanel()
             return
         }
         let moved = CommandLineModel.secretsToEnvironment(typed.arguments)
         let run = PendingRun(
+            generation: appState.installationGeneration,
             title: typed.registryTitle ?? typed.arguments.prefix(2).joined(separator: " "),
             binary: typed.binary, arguments: moved.arguments, environment: moved.environment,
             standardInput: nil, category: typed.category, risk: typed.risk,
@@ -522,6 +530,11 @@ struct CommandPaletteView: View {
     private func start(_ run: PendingRun) {
         pendingRun = nil
         guard !running else { return }
+        guard run.generation == appState.installationGeneration,
+              !run.mutation || appState.installationMutationsAllowed else {
+            parseError = "The installation changed. Review the command again."
+            return
+        }
         running = true
         output = ""
         exitCode = nil

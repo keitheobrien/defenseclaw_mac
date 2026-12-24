@@ -517,6 +517,8 @@ struct InstallationContextTests {
         let environment = CLIRunner.subprocessEnvironment(
             inheriting: [
                 "PATH": "/custom/bin",
+                "OTEL_RESOURCE_ATTRIBUTES": "fixture.attribute=fixture",
+                "OTEL_SERVICE_NAME": "fixture",
                 "DEFENSECLAW_CONFIG": "/attacker/config.yaml",
                 "DEFENSECLAW_HOME": "/attacker/home",
             ],
@@ -525,6 +527,8 @@ struct InstallationContextTests {
         )
         expect(environment["DEFENSECLAW_CONFIG"] == context.configURL.path, "config env is pinned")
         expect(environment["DEFENSECLAW_HOME"] == context.homeRoot.path, "home env is pinned")
+        expect(environment["OTEL_RESOURCE_ATTRIBUTES"] == nil && environment["OTEL_SERVICE_NAME"] == "fixture",
+               "app-launched SDK resources must not include the launcher's attributes")
         expect(environment["PATH"]?.hasPrefix("/custom/bin") == true, "normal PATH inheritance remains")
     }
 

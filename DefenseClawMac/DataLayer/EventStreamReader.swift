@@ -301,7 +301,8 @@ actor EventStreamReader {
             let decision = value("defenseclaw.guardrail.decision", "defenseclaw.judge.action",
                                  "defenseclaw.guardrail.effective_action", "defenseclaw.hook.result",
                                  "defenseclaw.enforcement.effective_action", "defenseclaw.approval.result")
-            let action = decision.isEmpty ? (projection["outcome"] as? String ?? row.action) : decision
+            let action = decision.isEmpty ? (projection["outcome"] as? String ?? row.action)
+                : (decision.lowercased().hasPrefix("action_") ? CanonicalPayload.inspectionAction(decision) : decision)
             let reason = value("defenseclaw.guardrail.reason", "defenseclaw.guardrail.evidence_summary",
                                "defenseclaw.finding.description", "defenseclaw.judge.error_summary",
                                "defenseclaw.error.summary")
@@ -387,6 +388,10 @@ actor EventStreamReader {
         add("Request ID", safeText(row.requestID))
         add("Run ID", safeText(row.runID))
         add("Trace ID", safeText(row.traceID))
+        for (label, value) in CanonicalPayload.inspectionFacts(payload) { add(label, value) }
+        add("Emergency mode", text("defenseclaw.emergency_stop.mode"))
+        add("Emergency action", text("defenseclaw.emergency_stop.action"))
+        add("Layer", text("defenseclaw.emergency_stop.layer"))
         let correlation = projection["correlation"] as? [String: Any] ?? [:]
         add("Span ID", safeText(CanonicalPayload.text(correlation, "span_id")))
         add("Session ID", safeText(row.sessionID))

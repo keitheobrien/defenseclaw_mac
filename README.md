@@ -12,6 +12,7 @@ The menu bar shield shows gateway and alert status while the main window is clos
 
 ## Recent releases
 
+- **1.1.46** adds Emergency Stop controls on supported standalone installations and shows AI Defense Agent Inspect v2 enrollment, inspection health and Splunk AO status on managed Macs. The unified installer includes DefenseClaw **1.0.14**. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.46)
 - **1.1.45** checks GitHub’s public releases when the API rate limit is reached or a connection times out. The updater verifies the Mac ZIP against the SHA-256 checksum GitHub publishes for that exact file. Settings shows the available version and waits for you to choose **Install & Restart**. The unified installer includes DefenseClaw **1.0.13**. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.45)
 - **1.1.44** aligns the Setup cards within each row, including the longer Sandbox card, while keeping descriptions fully visible as the window resizes. The unified installer includes DefenseClaw **1.0.13**. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.44)
 - **1.1.43** shows when Runtime has limited visibility, flags missing credentials and failing exports in Setup, and explains what happens when you change gateway or sandbox settings. Inventory marks incomplete agent counts, and AI Discovery shows the reported Cowork state. The unified installer includes DefenseClaw **1.0.13**. [Release notes](https://github.com/keitheobrien/defenseclaw_mac/releases/tag/v1.1.43)
@@ -165,6 +166,8 @@ Search the **Essentials**, **Protection**, and **Integrations** groups for conne
 Use **Settings → General** to control Dock icon visibility and whether closing the window hides the app. Notification settings control native alerts for new high and critical findings.
 
 ## Runtime compatibility
+
+See [DefenseClaw 1.0.14 support and verification](docs/RUNTIME_1.0.14_FEATURE_VERIFICATION_2026-12-23.md). Overview shows Emergency Stop on supported standalone installations. Setup identifies the AI Defense API selected by the gateway. Agent Inspect v2 requires a generation 2 Secure Client enrollment. Per-user API keys continue to use Chat Inspect v1 with a regional HTTPS origin. On managed installations, check Overview for reported inspection health and Splunk AO delivery status.
 
 The app targets DefenseClaw's schema 9 and reads the schema 10 sandbox layout that runtime 1.0.12 introduced; it uses capabilities reported by the selected runtime. The verification reports cover tested runtime features, native UI behavior, and the scope of external integration testing. [Runtime 1.0.13 UX review and verification](docs/RUNTIME_1.0.13_UX_2026-12-16.md) · [Runtime 1.0.13 alignment and TUI capability audit](docs/RUNTIME_1.0.13_TUI_AUDIT_2026-12-12.md) · [Runtime 1.0.11 vault and skill inventory](docs/RUNTIME_1.0.11_FEATURE_VERIFICATION_2026-12-01.md) · [Runtime 1.0.10 feature matrix](docs/RUNTIME_1.0.10_FEATURE_VERIFICATION_2026-11-24.md) · [macOS interface verification](docs/UX_REDESIGN_VERIFICATION_2026-11-25.md)
 

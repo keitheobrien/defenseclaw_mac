@@ -66,6 +66,12 @@ struct OverviewView: View {
                 // first, the four headline numbers next, then live detail;
                 // reference material is collapsed until asked for.
                 statusHeader
+                if appState.availableRootCommands?.contains("emergency-stop") == true {
+                    EmergencyStopCard().id(appState.installationGeneration)
+                }
+                if case .managedReadOnly = appState.installationContext.accessMode {
+                    AIDefenseInspectionView()
+                }
                 noticesCard
                 enforcementTilesCard
                 runtimeCoverageCard

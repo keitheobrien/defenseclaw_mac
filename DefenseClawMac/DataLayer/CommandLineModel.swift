@@ -222,6 +222,11 @@ enum CommandLineModel {
     /// command_line.infer_command_risk.
     static func risk(category: String, arguments: [String]) -> CommandRisk {
         let lowered = arguments.map { $0.lowercased() }
+        // Only the verb determines access. An issuer, ID or reason can
+        // itself be "status", "--help" or any other token.
+        if lowered.first == "emergency-stop" {
+            return CommandRegistry.emergencyStopReads(lowered.dropFirst().first ?? "") ? .readOnly : .destructive
+        }
         if carriesSecret(lowered) { return .secret }
         guard let first = lowered.first else { return .readOnly }
         if hasAny(lowered, ["uninstall", "reset", "remove", "delete", "quarantine", "wipe"]) {
@@ -288,7 +293,11 @@ enum CommandLineModel {
                 + "if you are up to date, nothing changes."
         }
         if verb == "rollback" {
-            return "Rollback command. Restores the previous release's binaries and restarts the gateway."
+            let summary = "Rollback command. Restores the previous release's binaries and restarts the gateway."
+            guard let installedVersion, installedVersion.compare("1.0.14", options: .numeric) != .orderedAscending else {
+                return summary
+            }
+            return summary + " Rolling back to an earlier 1.0.x release below 1.0.14 sets aside Emergency Stop settings. Verify protection after rollback."
         }
         return ""
     }
@@ -315,6 +324,18 @@ enum CommandLineModel {
     static func summary(
         binary: String, arguments: [String], category: String, risk: CommandRisk, installedVersion: String?
     ) -> String {
+        if arguments.first == "emergency-stop" {
+            switch arguments.dropFirst().first {
+            case "engage":
+                return "Blocks all agents unless scoped. A stop persists until expiry or release. Halt can end turns, contain can freeze processes and terminate can lose unsaved work."
+            case "release":
+                return arguments.contains("--reset-store")
+                    ? "Quarantines invalid state and releases all stops. Agent activity may resume."
+                    : "Releases the selected stops. Suspended agents may resume immediately."
+            case "resync": return "Permanently advances the issuer’s sequence floor. Earlier directives will be refused."
+            default: break
+            }
+        }
         let upgrade = upgradeSummary(arguments: arguments, installedVersion: installedVersion)
         if !upgrade.isEmpty { return upgrade }
         let verbs = gatewayVerbs(binary: binary, arguments: arguments)
@@ -402,6 +423,9 @@ enum CommandLineModel {
     /// verb.
     static func readsOnly(binary: String, arguments: [String], registry: [CommandDefinition]) -> Bool {
         let lowered = arguments.map { $0.lowercased() }
+        if lowered.first == "emergency-stop" {
+            return CommandRegistry.emergencyStopReads(lowered.dropFirst().first ?? "")
+        }
         if lowered.contains("--help") || lowered.contains("-h") { return true }
         let entry = registryEntry(binary: binary, arguments: arguments, registry: registry)
         let category = entry?.category ?? self.category(forArguments: arguments)

@@ -63,6 +63,7 @@ enum DocsLinks {
         "get-started/unified-llm-key/": "Unified LLM key",
         "get-started/upgrade/": "Upgrade DefenseClaw",
         "get-started/uninstall/": "Uninstall",
+        "guardrail/emergency-stop/": "Emergency Stop",
         "guardrail/why-blocked/": "Why was this blocked?",
         "guardrail/rules/": "Packs and rules",
         "guardrail/setup/": "Guardrail setup and modes",
@@ -289,11 +290,12 @@ enum DocsLinks {
         case sandboxNetwork, sandboxFirstSession, sandboxVault
         case alertRule, alertFalseBlock, customRulePack
         case claudeDesktop, runtimeCoverage, runtimeCorrelation, runtimeGrants, runtimePlaneD, substrateSignIn, setupProblems, knownLimits
-        case commandReference, sandboxUndo, mcpServers, installScan
+        case emergencyStop, commandReference, sandboxUndo, mcpServers, installScan
     }
 
     static func topic(_ topic: Topic) -> DocsLink {
         switch topic {
+        case .emergencyStop: page("guardrail/emergency-stop/")
         case .gatewayDown: page("guardrail/setup-problems/", "gateway-down")
         case .gatewayToken: page("reference/keys/", "gateway-and-connector-scoped-tokens")
         case .upgradeGuide: page("get-started/upgrade/")
@@ -362,6 +364,7 @@ enum DocsLinks {
         (["keys"], page("reference/keys/", "keys-subcommands")),
         (["guardrail"], page("reference/cli/", "guardrail")),
         (["alerts"], page("reference/cli/", "audit--alerts")),
+        (["emergency-stop"], topic(.emergencyStop)),
         (["doctor"], page("reference/cli/", "doctor")),
         (["config"], page("reference/cli/", "configuration")),
         (["skill"], page("scanning/skill-scanner/", "manage-individual-skills")),

@@ -520,12 +520,39 @@ enum CommandRegistry {
         CommandDefinition(id: 281, title: "help", binary: "defenseclaw", arguments: ["--help"], summary: "Show CLI help", category: "info", requiresInput: false, usage: ""),
     ]
 
+    // These verbs are missing from the 1.0.14 TUI table. Leave the
+    // generated rows intact and check support in the selected CLI.
+    private static let emergencyStopCommands: [CommandDefinition] = {
+        let entries = [
+            ("status", "Inspect live status or the degraded on-disk state.", "[--verbose] [--json]"),
+            ("list", "Show active directives and expiry times.", "[--json]"),
+            ("events", "Read recent Emergency Stop audit events.", "[--limit 1…500] [--json]"),
+            ("engage", "Block agent activity. Without a scope this affects every agent. Use only public audit reasons.",
+             "[--mode deny|halt|contain|terminate] [--connector NAME] [--user NAME] [--uid UID] [--ttl 30m] [--stop-sandboxes] [--id ID] [--issuer NAME] [--reason TEXT] [--json]"),
+            ("release", "Release selected directives or all stops. Reset only to recover invalid state.",
+             "(--id ID … | --all [--reset-store]) [--issuer NAME] [--reason TEXT] [--json]"),
+            ("resync", "Advance an issuer’s sequence floor after a verified gap.", "--issuer NAME --accept-seq N [--json]")
+        ]
+        return entries.enumerated().map { index, item in
+            let (verb, summary, usage) = item
+            return CommandDefinition(id: sourceCount + index, title: "emergency-stop \(verb)", binary: "defenseclaw",
+                                     arguments: ["emergency-stop", verb], summary: summary,
+                                     category: emergencyStopReads(verb) ? "info" : "enforce",
+                                     requiresInput: ["release", "resync"].contains(verb), usage: usage)
+        }
+    }()
+
+    static func emergencyStopReads(_ verb: String) -> Bool {
+        ["status", "list", "events"].contains(verb)
+    }
+
     /// Keep the generated source table exact while exposing only commands the
     /// installed runtime reports in its setup catalog.
     static func paletteCommands(
-        supportedSetupCommands: Set<String>?, supportedRuntimeCommands: Set<String>? = nil, runtimeVersion: String? = nil
+        supportedSetupCommands: Set<String>?, supportedRuntimeCommands: Set<String>? = nil, runtimeVersion: String? = nil,
+        rootCommands: Set<String>? = nil
     ) -> [CommandDefinition] {
-        all.filter { command in
+        let available = all.filter { command in
             if command.arguments.starts(with: ["sandbox", "vault"]) {
                 guard let version = runtimeVersion else { return false }
                 let parts = version.split(separator: ".").compactMap { Int($0) }
@@ -546,6 +573,8 @@ enum CommandRegistry {
                   command.arguments[2] == "--yes" else { return true }
             return supportedSetupCommands?.contains(command.arguments[1]) == true
         }
+        guard rootCommands?.contains("emergency-stop") == true else { return available }
+        return available + emergencyStopCommands
     }
 
     static func setupCommands(from help: String) -> Set<String> {

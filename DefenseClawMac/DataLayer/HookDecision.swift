@@ -118,8 +118,8 @@ enum HookDecision: String, Sendable {
             }
             return (structuredValue ?? tokens[name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
-        let action = field("action")
-        let rawAction = field("raw_action")
+        let action = CanonicalPayload.inspectionAction(field("action"))
+        let rawAction = CanonicalPayload.inspectionAction(field("raw_action"))
         let mode = field("mode")
         let wouldBlock = optionalBool(structured.keys.contains("would_block") ? structured["would_block"] : tokens["would_block"]) == true
         var explicitEnforced = optionalBool(enforced)

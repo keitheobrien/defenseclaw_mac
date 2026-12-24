@@ -281,13 +281,15 @@ enum TUIWizards {
         baseArgs: ["setup", "guardrail"],
         commandBuilder: aiDefenseCommands,
         secretInputField: "secret",
+        validation: aiDefenseValidation,
+        liveDefaults: aiDefenseDefaults,
         fields: [
             WizardField(
                 key: "endpoint",
                 label: "Endpoint",
                 kind: .text(placeholder: "https://us.api.inspect.aidefense.security.cisco.com"),
                 defaultValue: "https://us.api.inspect.aidefense.security.cisco.com",
-                help: "Use the regional endpoint associated with your Cisco AI Defense tenant."
+                help: "Enter the regional HTTPS origin only. The gateway adds the inspection path."
             ),
             WizardField(
                 key: "api-key-env",
@@ -1195,8 +1197,8 @@ enum TUIWizards {
                         defaultValue: "HIGH", help: "Lowest finding severity that asks for approval.", minimumRuntimeMajor: 1),
             WizardField(key: "restart", label: "Restart after", kind: .bool, defaultValue: "yes",
                         help: _restartHelp, minimumRuntimeMajor: 1),
-            WizardField(key: "disable", label: "Disable the guardrail instead", kind: .flagOnly, defaultValue: "no",
-                        help: "Runs `guardrail disable`: for the selected connector only (its peers stay on), or in global scope for every active connector.",
+            WizardField(key: "disable", label: "Turn off inspection", kind: .flagOnly, defaultValue: "no",
+                        help: "Turns inspection off for the selected connector or all connectors in global scope. To block agents, use Emergency Stop (runtime 1.0.14+).",
                         minimumRuntimeMajor: 1),
         ]
     }()
@@ -2076,6 +2078,30 @@ enum TUIWizards {
         // The name becomes an argv word: refuse anything that is not one.
         if !isEnvironmentVariableName(value(v, "env")) { return "Invalid environment variable name: \(value(v, "env"))." }
         if action == "set", value(v, "secret").isEmpty { return "Secret value is required for set." }
+        return nil
+    }
+
+    static func aiDefenseDefaults(_ raw: YAMLNode) -> [String: String] {
+        var result: [String: String] = [:]
+        result["endpoint"] = raw["cisco_ai_defense.endpoint"]?.string
+        result["api-key-env"] = raw["cisco_ai_defense.api_key_env"]?.string
+        result["timeout-ms"] = raw["cisco_ai_defense.timeout_ms"]?.string
+        if let mode = raw["guardrail.scanner_mode"]?.string, ["both", "remote"].contains(mode) {
+            result["scanner-mode"] = mode
+        }
+        return result
+    }
+
+    static func aiDefenseValidation(_ v: [String: String]) -> String? {
+        guard isEnvironmentVariableName(value(v, "api-key-env")) else {
+            return "Enter the variable name here and the credential in the API key field."
+        }
+        guard let url = URLComponents(string: value(v, "endpoint")),
+              url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
+              ["", "/"].contains(url.percentEncodedPath), url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else {
+            return "Enter a regional HTTPS origin without an API path, credentials, query or fragment."
+        }
         return nil
     }
 
